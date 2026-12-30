@@ -1,0 +1,1594 @@
+// Port of Hunspell 1.7.6 src/hunspell/affentry.cxx and the affix checks of affixmgr.cxx.
+// `p` and `s` parameters are rule indexes; NONE is upstream's null pointer.
+namespace hunspell
+
+/// Next position in a condition, NPOS at its end.
+@inline
+fn nextc(c: [u8], p: u64) -> u64 {
+    if p + 1 < c.len() { p + 1 } else { NPOS }
+}
+
+/// Skips the rest of a group, stopping on its bracket.
+fn skip_group(c: [u8], from: u64) -> u64 {
+    let p = from
+    while p != NPOS && c[p] != ']' {
+        p = nextc(c, p)
+    }
+    p
+}
+
+/// `PfxEntry::test_condition`.
+fn AffixMgr.pfx_cond(a: AffixMgr, e: Aff, s: [u8]) -> bool {
+    if e.numconds == 0 {
+        return true
+    }
+    let c = a.str(e.cond, e.condlen)
+    let utf = (e.opts & AE_UTF8) != 0
+    let st: u64 = 0
+    let pos = NPOS
+    let neg = false
+    let ingroup = false
+    let p: u64 = 0
+    let n = s.len()
+    while p != NPOS {
+        let ch = c[p]
+        if ch == '[' {
+            neg = false
+            ingroup = false
+            p = nextc(c, p)
+            pos = st
+        } else if ch == '^' {
+            p = nextc(c, p)
+            neg = true
+        } else if ch == ']' {
+            if neg == ingroup {
+                return false
+            }
+            pos = NPOS
+            p = nextc(c, p)
+            if !ingroup && st < n {
+                st = if utf { utf8_next(s, st) } else { st + 1 }
+            }
+            if st == n && p != NPOS {
+                return false
+            }
+        } else if ch == '.' && pos == NPOS {
+            if st == n {
+                return false
+            }
+            p = nextc(c, p)
+            st = if utf { utf8_next(s, st) } else { st + 1 }
+        } else if st < n && s[st] == ch {
+            st += 1
+            p = nextc(c, p)
+            if utf && s[st - 1] >= 128 {
+                while p != NPOS && is_cont(c[p]) {
+                    if st >= n || c[p] != s[st] {
+                        if pos == NPOS {
+                            return false
+                        }
+                        st = pos
+                        break
+                    }
+                    p = nextc(c, p)
+                    st += 1
+                }
+                if pos != NPOS && st != pos {
+                    ingroup = true
+                    p = skip_group(c, p)
+                }
+            } else if pos != NPOS {
+                ingroup = true
+                p = skip_group(c, p)
+            }
+        } else if pos != NPOS {
+            p = nextc(c, p)
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Byte before position `st + 1`; 0 before the start.
+@inline
+fn atm(s: [u8], st: i64) -> u8 {
+    if st >= 0 { s[st.to_u64()] } else { 0 }
+}
+
+/// `SfxEntry::test_condition`: the condition is stored back to front and `s` is read from its end.
+fn AffixMgr.sfx_cond(a: AffixMgr, e: Aff, s: [u8]) -> bool {
+    if e.numconds == 0 {
+        return true
+    }
+    let c = a.str(e.cond, e.condlen)
+    let utf = (e.opts & AE_UTF8) != 0
+    let none: i64 = -9
+    let st = s.len().to_i64() - 1
+    let pos = none
+    let neg = false
+    let ingroup = false
+    let p: u64 = 0
+    let i: u64 = 1
+    let nc = e.numconds.to_u64()
+    while p != NPOS {
+        let ch = c[p]
+        if ch == '[' {
+            p = nextc(c, p)
+            pos = st
+        } else if ch == '^' {
+            p = nextc(c, p)
+            neg = true
+        } else if ch == ']' {
+            if !neg && !ingroup {
+                return false
+            }
+            i += 1
+            if !ingroup {
+                while utf && st >= 0 && is_cont(atm(s, st)) {
+                    st -= 1
+                }
+                st -= 1
+            }
+            pos = none
+            neg = false
+            ingroup = false
+            p = nextc(c, p)
+            if st < 0 && p != NPOS {
+                return false
+            }
+        } else if ch == '.' && pos == none {
+            p = nextc(c, p)
+            while utf && st >= 0 && is_cont(atm(s, st)) {
+                st -= 1
+            }
+            st -= 1
+            if st < 0 {
+                return p == NPOS
+            }
+        } else if atm(s, st) == ch {
+            p = nextc(c, p)
+            if utf && ch >= 128 {
+                st -= 1
+                while p != NPOS && st >= 0 {
+                    if c[p] != atm(s, st) {
+                        if pos == none {
+                            return false
+                        }
+                        st = pos
+                        break
+                    }
+                    // first byte of the character
+                    if !is_cont(c[p]) {
+                        break
+                    }
+                    p = nextc(c, p)
+                    st -= 1
+                }
+                if pos != none && st != pos {
+                    if neg {
+                        return false
+                    }
+                    if i == nc {
+                        return true
+                    }
+                    ingroup = true
+                    p = skip_group(c, p)
+                    st -= 1
+                }
+                if p != NPOS && c[p] != ']' {
+                    p = nextc(c, p)
+                }
+            } else if pos != none {
+                if neg {
+                    return false
+                }
+                if i == nc {
+                    return true
+                }
+                ingroup = true
+                p = skip_group(c, p)
+                st -= 1
+            }
+            if pos == none {
+                i += 1
+                st -= 1
+            }
+            if st < 0 && p != NPOS && c[p] != ']' {
+                return false
+            }
+        } else if pos != none {
+            p = nextc(c, p)
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// `PfxEntry::add`: the word with the prefix, or empty.
+fn AffixMgr.pfx_add(a: AffixMgr, e: Aff, w: [u8]) -> Vec<u8> {
+    let strip = a.str(e.strip, e.striplen)
+    let n = w.len()
+    if (n > strip.len() || (n == 0 && a.fullstrip)) && n >= e.numconds.to_u64() && a.pfx_cond(e, w)
+        && starts(w, strip)
+    {
+        let r = a.str(e.appnd, e.applen).to_vec()
+        r.push_bytes(w[strip.len()..n])
+        return r
+    }
+    []
+}
+
+/// `SfxEntry::add`: the word with the suffix, or empty.
+fn AffixMgr.sfx_add(a: AffixMgr, e: Aff, w: [u8]) -> Vec<u8> {
+    let strip = a.str(e.strip, e.striplen)
+    let n = w.len()
+    if (n > strip.len() || (n == 0 && a.fullstrip)) && n >= e.numconds.to_u64() && a.sfx_cond(e, w)
+        && std.bytes.ends_with(w, strip)
+    {
+        let r = w[0..n - strip.len()].to_vec()
+        r.push_bytes(a.str(e.appnd, e.applen))
+        return r
+    }
+    []
+}
+
+fn pf(ok: bool, bad: str) -> str {
+    if ok { "pass" } else { bad.clone() }
+}
+
+fn AffixMgr.pfx_applies(a: AffixMgr, mut st: St, e: Aff, h: u32, needflag: u16) -> bool {
+    let t = st.traced()
+    let ok = a.hf(h, e.flag)
+    if t {
+        a.trace_test(mut st, "pfx-aflag", e.flag, "dic", a.store.astr(h), pf(ok, "fail"))
+    }
+    if !ok {
+        return false
+    }
+    ok = !a.cont_has(e, a.needaffix)
+    if t && a.needaffix != 0 {
+        a.trace_test(
+            mut st, "needaffix", a.needaffix, "pfx-cont", a.cont(e),
+            pf(ok, "fail, this prefix needs a further affix"),
+        )
+    }
+    if !ok {
+        return false
+    }
+    ok = !a.cont_has(e, a.circumfix)
+    if t && a.circumfix != 0 {
+        a.trace_test(
+            mut st, "circumfix", a.circumfix, "pfx-cont", a.cont(e),
+            if ok { "pass, prefix may stand alone" } else { "fail, a circumfix prefix needs its suffix" },
+        )
+    }
+    if !ok {
+        return false
+    }
+    if needflag != 0 {
+        let in_dic = a.hf(h, needflag)
+        let in_cont = a.cont_has(e, needflag)
+        if t {
+            if in_cont && !in_dic {
+                a.trace_test(mut st, "needflag", needflag, "pfx-cont", a.cont(e), "pass")
+            } else {
+                a.trace_test(
+                    mut st, "needflag", needflag, "dic", a.store.astr(h),
+                    pf(in_dic, "fail, the stem lacks the flag the caller asked for"),
+                )
+            }
+        }
+        return in_dic || in_cont
+    }
+    true
+}
+
+/// Reports what follows an entry that was turned down.
+fn AffixMgr.trace_next(a: AffixMgr, mut st: St, w: [u8], h: u32) {
+    if h != NONE {
+        a.trace_entry(mut st, w, "", h)
+    } else {
+        st.emit([v("lookup \""), w.to_vec(), v("\" -> no more homonyms")])
+    }
+}
+
+fn AffixMgr.trace_cond(a: AffixMgr, mut st: St, e: Aff, is_sfx: bool, w: [u8], ok: bool) {
+    st.emit([
+        v("test condition cond=\""), a.condition_text(e, is_sfx), v("\" on \""), w.to_vec(),
+        v("\" -> ${pf(ok, "fail")}"),
+    ])
+}
+
+/// `PfxEntry::checkword`.
+fn AffixMgr.pfx_checkword(
+    a: AffixMgr, mut st: St, p: u32, word: [u8], start: u64, len: u64, in_compound: u8, needflag: u16,
+) -> u32 {
+    let e = a.pfx.ents[p.to_u64()]
+    let t = st.traced()
+    if t {
+        a.trace_affix(mut st, "pfx", e, false)
+        st.tr.depth += 1
+    }
+    let r = a.pfx_checkword_in(mut st, p, e, word, start, len, in_compound, needflag, t)
+    if t {
+        st.tr.depth -= 1
+    }
+    r
+}
+
+fn AffixMgr.pfx_checkword_in(
+    a: AffixMgr, mut st: St, p: u32, e: Aff, word: [u8], start: u64, len: u64, in_compound: u8, needflag: u16,
+    t: bool,
+) -> u32 {
+    let al = e.applen.to_u64()
+    if len < al {
+        return NONE
+    }
+    let tmpl = len - al
+    if tmpl == 0 && !a.fullstrip {
+        if t {
+            st.emit([v("test length have=0 -> fail, nothing would be left of the word")])
+        }
+        return NONE
+    }
+    let tmp = std.mem.take(mut st.w_pfx)
+    assign(mut tmp, a.str(e.strip, e.striplen))
+    tmp.push_bytes(word[start + al..start + len])
+    if t {
+        st.emit([v("stem \""), tmp.clone(), v("\"")])
+    }
+    let r = NONE
+    let passes = a.pfx_cond(e, tmp)
+    if t {
+        a.trace_cond(mut st, e, false, tmp, passes)
+    }
+    if passes {
+        let h = a.lookup(tmp)
+        if t {
+            if h != NONE {
+                a.trace_entry(mut st, tmp, "", h)
+            } else {
+                st.emit([v("lookup \""), tmp.clone(), v("\" -> miss")])
+            }
+        }
+        while h != NONE {
+            if a.pfx_applies(mut st, e, h, needflag) {
+                if t {
+                    st.emit([v("accept")])
+                }
+                r = h
+                break
+            }
+            h = a.store.homonym(h)
+            if t {
+                a.trace_next(mut st, tmp, h)
+            }
+        }
+        if r == NONE && (e.opts & AE_XPRODUCT) != 0 {
+            r = a.suffix_check(mut st, tmp, 0, tmp.len(), AE_XPRODUCT, p, 0, needflag, in_compound, 0)
+        }
+    }
+    st.w_pfx = tmp
+    r
+}
+
+/// Whether a two-suffix or morphological check of prefix `e` can go on, with the root left in `tmp`.
+fn AffixMgr.pfx_root(a: AffixMgr, e: Aff, word: [u8], start: u64, len: u64, mut tmp: Vec<u8>) -> bool {
+    let al = e.applen.to_u64()
+    if len < al || (len == al && !a.fullstrip) || len - al + e.striplen.to_u64() < e.numconds.to_u64() {
+        return false
+    }
+    assign(mut tmp, a.str(e.strip, e.striplen))
+    tmp.push_bytes(word[start + al..start + len])
+    a.pfx_cond(e, tmp)
+}
+
+fn AffixMgr.pfx_check_twosfx(
+    a: AffixMgr, mut st: St, p: u32, word: [u8], start: u64, len: u64, in_compound: u8, needflag: u16,
+) -> u32 {
+    let e = a.pfx.ents[p.to_u64()]
+    let tmp = std.mem.take(mut st.w_pfx2)
+    let r = NONE
+    if a.pfx_root(e, word, start, len, mut tmp) && (e.opts & AE_XPRODUCT) != 0 && in_compound != IN_CPD_BEGIN {
+        r = a.suffix_check_twosfx(mut st, tmp, 0, tmp.len(), AE_XPRODUCT, p, needflag)
+    }
+    st.w_pfx2 = tmp
+    r
+}
+
+fn AffixMgr.pfx_check_twosfx_morph(
+    a: AffixMgr, mut st: St, p: u32, word: [u8], start: u64, len: u64, in_compound: u8, needflag: u16,
+) -> Vec<u8> {
+    let e = a.pfx.ents[p.to_u64()]
+    let tmp: Vec<u8> = []
+    if a.pfx_root(e, word, start, len, mut tmp) && (e.opts & AE_XPRODUCT) != 0 && in_compound != IN_CPD_BEGIN {
+        return a.suffix_check_twosfx_morph(mut st, tmp, 0, tmp.len(), AE_XPRODUCT, p, needflag)
+    }
+    []
+}
+
+/// Appends the stem field of `h`, unless its data has one.
+pub fn AffixMgr.append_morph_stem(a: AffixMgr, mut r: Vec<u8>, h: u32) {
+    let tag: [u8; 3] = if a.complexprefixes { b":ts" } else { b"st:" }
+    if a.store.has_data(h) && has(a.store.data(h), tag) {
+        return
+    }
+    r.push(' ')
+    if a.complexprefixes {
+        r.push_bytes(a.store.word(h))
+        r.push_bytes(tag)
+    } else {
+        r.push_bytes(tag)
+        r.push_bytes(a.store.word(h))
+    }
+}
+
+pub fn AffixMgr.debugflag(a: AffixMgr, mut r: Vec<u8>, flag: u16) {
+    r.push_bytes(b" fl:")
+    r.push_bytes(a.encode_flag(flag))
+}
+
+fn AffixMgr.pfx_check_morph(
+    a: AffixMgr, mut st: St, p: u32, word: [u8], start: u64, len: u64, in_compound: u8, needflag: u16,
+) -> Vec<u8> {
+    let e = a.pfx.ents[p.to_u64()]
+    let r: Vec<u8> = []
+    let tmp: Vec<u8> = []
+    if !a.pfx_root(e, word, start, len, mut tmp) {
+        return r
+    }
+    let h = a.lookup(tmp)
+    while h != NONE {
+        let listening = st.tr.listening
+        st.tr.listening = false
+        let ok = a.pfx_applies(mut st, e, h, needflag)
+        st.tr.listening = listening
+        if ok {
+            if e.morph != NONE {
+                r.push(' ')
+                r.push_bytes(a.store.str_at(e.morph))
+            } else {
+                r.push_bytes(a.str(e.appnd, e.applen))
+            }
+            a.append_morph_stem(mut r, h)
+            if a.store.has_data(h) {
+                r.push(' ')
+                r.push_bytes(a.store.data(h))
+            } else {
+                a.debugflag(mut r, e.flag)
+            }
+            r.push('\n')
+        }
+        h = a.store.homonym(h)
+    }
+    if (e.opts & AE_XPRODUCT) != 0 && in_compound != IN_CPD_BEGIN {
+        r.push_bytes(a.suffix_check_morph(mut st, tmp, 0, tmp.len(), AE_XPRODUCT, p, 0, needflag, 0))
+    }
+    r
+}
+
+/// `SfxEntry::applies_to`.
+fn AffixMgr.sfx_applies(
+    a: AffixMgr, mut st: St, e: Aff, h: u32, optflags: u8, p: u32, cclass: u16, needflag: u16, badflag: u16,
+) -> bool {
+    let t = st.traced()
+    let in_dic = a.hf(h, e.flag)
+    let in_prefix = p != NONE && a.cont_has(a.pfx.ents[p.to_u64()], e.flag)
+    if t {
+        if in_prefix && !in_dic {
+            a.trace_test(
+                mut st, "sfx-aflag", e.flag, "pfx-cont", a.cont(a.pfx.ents[p.to_u64()]),
+                "pass, the prefix enables this suffix",
+            )
+        } else {
+            a.trace_test(mut st, "sfx-aflag", e.flag, "dic", a.store.astr(h), pf(in_dic, "fail"))
+        }
+    }
+    if !in_dic && !in_prefix {
+        return false
+    }
+    if (optflags & AE_XPRODUCT) != 0 {
+        let pflag: u16 = if p != NONE { a.pfx.ents[p.to_u64()].flag } else { 0 }
+        in_dic = p != NONE && a.hf(h, pflag)
+        let in_cont = p != NONE && a.cont_has(e, pflag)
+        if t {
+            if in_cont && !in_dic {
+                a.trace_test(mut st, "xprod", pflag, "sfx-cont", a.cont(e), "pass, this suffix enables the prefix")
+            } else {
+                a.trace_test(
+                    mut st, "xprod", pflag, "dic", a.store.astr(h),
+                    pf(in_dic, "fail, the stem does not take the prefix as well"),
+                )
+            }
+        }
+        if !in_dic && !in_cont {
+            return false
+        }
+    }
+    if cclass != 0 {
+        let ok = a.cont_has(e, cclass)
+        if t {
+            a.trace_test(
+                mut st, "cclass", cclass, "sfx-cont", a.cont(e),
+                pf(ok, "fail, this suffix does not continue the last one"),
+            )
+        }
+        if !ok {
+            return false
+        }
+    }
+    if badflag != 0 {
+        let ok = !a.hf(h, badflag)
+        if t {
+            a.trace_test(
+                mut st, "badflag", badflag, "dic", a.store.astr(h),
+                pf(ok, "fail, the stem has a flag this context forbids"),
+            )
+        }
+        if !ok {
+            return false
+        }
+    }
+    if needflag != 0 {
+        in_dic = a.hf(h, needflag)
+        let in_cont = a.cont_has(e, needflag)
+        if t {
+            if in_cont && !in_dic {
+                a.trace_test(mut st, "needflag", needflag, "sfx-cont", a.cont(e), "pass")
+            } else {
+                a.trace_test(
+                    mut st, "needflag", needflag, "dic", a.store.astr(h),
+                    pf(in_dic, "fail, the stem lacks the flag the caller asked for"),
+                )
+            }
+        }
+        if !in_dic && !in_cont {
+            return false
+        }
+    }
+    true
+}
+
+/// `SfxEntry::checkword`.
+@inline
+fn AffixMgr.sfx_checkword(
+    a: AffixMgr, mut st: St, s: u32, word: [u8], start: u64, len: u64, optflags: u8, p: u32, cclass: u16,
+    needflag: u16, badflag: u16, mut last: (u64, u32),
+) -> u32 {
+    if st.traced() {
+        return a.sfx_checkword_traced(mut st, s, word, start, len, optflags, p, cclass, needflag, badflag)
+    }
+    let e = a.sfx.ents[s.to_u64()]
+    if (optflags & AE_XPRODUCT) != 0 && (e.opts & AE_XPRODUCT) == 0 {
+        return NONE
+    }
+    let al = e.applen.to_u64()
+    if len < al {
+        return NONE
+    }
+    let tmpl = len - al
+    if (tmpl == 0 && !a.fullstrip) || tmpl + e.striplen.to_u64() < e.numconds.to_u64() {
+        return NONE
+    }
+    let root = word[start..start + tmpl]
+    if e.striplen == 0 {
+        // rules with endings of the same length share the root
+        if last.0 != tmpl {
+            last = (tmpl, a.lookup(root))
+        }
+        return a.sfx_find(mut st, e, root, last.1, optflags, p, cclass, needflag, badflag)
+    }
+    let tmp = std.mem.take(mut st.w_sfx)
+    assign(mut tmp, root)
+    tmp.push_bytes(a.str(e.strip, e.striplen))
+    let r = a.sfx_find(mut st, e, tmp, a.lookup(tmp), optflags, p, cclass, needflag, badflag)
+    st.w_sfx = tmp
+    r
+}
+
+/// `at` is the entry of `root`. Upstream tests the condition before it looks the root up, which takes longer.
+@inline
+fn AffixMgr.sfx_find(
+    a: AffixMgr, mut st: St, e: Aff, root: [u8], at: u32, optflags: u8, p: u32, cclass: u16, needflag: u16,
+    badflag: u16,
+) -> u32 {
+    if at == NONE || !a.sfx_cond(e, root) {
+        return NONE
+    }
+    let h = at
+    while h != NONE {
+        if a.sfx_applies(mut st, e, h, optflags, p, cclass, needflag, badflag) {
+            return h
+        }
+        h = a.store.homonym(h)
+    }
+    NONE
+}
+
+fn AffixMgr.sfx_checkword_traced(
+    a: AffixMgr, mut st: St, s: u32, word: [u8], start: u64, len: u64, optflags: u8, p: u32, cclass: u16,
+    needflag: u16, badflag: u16,
+) -> u32 {
+    let e = a.sfx.ents[s.to_u64()]
+    a.trace_affix(mut st, "sfx", e, true)
+    st.tr.depth += 1
+    let r = NONE
+    let al = e.applen.to_u64()
+    if (optflags & AE_XPRODUCT) != 0 && (e.opts & AE_XPRODUCT) == 0 {
+        st.emit([v("test xprod -> fail, this suffix class does not cross with a prefix")])
+    } else if len < al {
+        r = NONE
+    } else if (len == al && !a.fullstrip) || len - al + e.striplen.to_u64() < e.numconds.to_u64() {
+        st.emit([
+            v("test length have=${len - al} need=${e.numconds} -> fail, too little is left of the word to test"),
+        ])
+    } else {
+        let tmp = word[start..start + len - al].to_vec()
+        tmp.push_bytes(a.str(e.strip, e.striplen))
+        st.emit([v("stem \""), tmp.clone(), v("\"")])
+        let passes = a.sfx_cond(e, tmp)
+        a.trace_cond(mut st, e, true, tmp, passes)
+        if passes {
+            let h = a.lookup(tmp)
+            if h != NONE {
+                a.trace_entry(mut st, tmp, "", h)
+            } else {
+                st.emit([v("lookup \""), tmp.clone(), v("\" -> miss")])
+            }
+            while h != NONE {
+                if a.sfx_applies(mut st, e, h, optflags, p, cclass, needflag, badflag) {
+                    st.emit([v("accept")])
+                    r = h
+                    break
+                }
+                h = a.store.homonym(h)
+                a.trace_next(mut st, tmp, h)
+            }
+        }
+    }
+    st.tr.depth -= 1
+    r
+}
+
+/// Leaves the root without suffix `e` in `tmp` when a two-suffix check can go on.
+fn AffixMgr.sfx_root(
+    a: AffixMgr, e: Aff, word: [u8], start: u64, len: u64, optflags: u8, mut tmp: Vec<u8>,
+) -> bool {
+    if (optflags & AE_XPRODUCT) != 0 && (e.opts & AE_XPRODUCT) == 0 {
+        return false
+    }
+    let al = e.applen.to_u64()
+    if len < al || (len == al && !a.fullstrip) || len - al + e.striplen.to_u64() < e.numconds.to_u64() {
+        return false
+    }
+    assign(mut tmp, word[start..start + len - al])
+    tmp.push_bytes(a.str(e.strip, e.striplen))
+    a.sfx_cond(e, tmp)
+}
+
+fn AffixMgr.sfx_check_twosfx(
+    a: AffixMgr, mut st: St, s: u32, word: [u8], start: u64, len: u64, optflags: u8, p: u32, needflag: u16,
+) -> u32 {
+    let e = a.sfx.ents[s.to_u64()]
+    let tmp = std.mem.take(mut st.w_sfx2)
+    let r = NONE
+    if a.sfx_root(e, word, start, len, optflags, mut tmp) {
+        if p == NONE || a.cont_has(e, a.pfx.ents[p.to_u64()].flag) {
+            r = a.suffix_check(mut st, tmp, 0, tmp.len(), 0, NONE, e.flag, needflag, IN_CPD_NOT, 0)
+        } else {
+            r = a.suffix_check(mut st, tmp, 0, tmp.len(), optflags, p, e.flag, needflag, IN_CPD_NOT, 0)
+        }
+    }
+    st.w_sfx2 = tmp
+    r
+}
+
+fn AffixMgr.sfx_check_twosfx_morph(
+    a: AffixMgr, mut st: St, s: u32, word: [u8], start: u64, len: u64, optflags: u8, p: u32, needflag: u16,
+) -> Vec<u8> {
+    let e = a.sfx.ents[s.to_u64()]
+    let r: Vec<u8> = []
+    let tmp: Vec<u8> = []
+    if !a.sfx_root(e, word, start, len, optflags, mut tmp) {
+        return r
+    }
+    if p == NONE || a.cont_has(e, a.pfx.ents[p.to_u64()].flag) {
+        let got = a.second_suffix_check_morph(mut st, tmp, 0, NONE, e.flag, needflag)
+        if got.len() > 0 {
+            if p != NONE && a.pfx.ents[p.to_u64()].morph != NONE {
+                r.push_bytes(a.store.str_at(a.pfx.ents[p.to_u64()].morph))
+                r.push(' ')
+            }
+            r.push_bytes(got)
+            chomp(mut r)
+        }
+    } else {
+        r = a.second_suffix_check_morph(mut st, tmp, optflags, p, e.flag, needflag)
+        chomp(mut r)
+    }
+    r
+}
+
+/// `SfxEntry::get_next_homonym`.
+fn AffixMgr.sfx_next_homonym(
+    a: AffixMgr, e: Aff, from: u32, optflags: u8, p: u32, cclass: u16, needflag: u16,
+) -> u32 {
+    let eflag: u16 = if p != NONE { a.pfx.ents[p.to_u64()].flag } else { 0 }
+    let h = a.store.homonym(from)
+    while h != NONE {
+        if (a.hf(h, e.flag) || (p != NONE && a.cont_has(a.pfx.ents[p.to_u64()], e.flag)))
+            && ((optflags & AE_XPRODUCT) == 0 || a.hf(h, eflag) || a.cont_has(e, eflag))
+            && (cclass == 0 || a.cont_has(e, cclass))
+            && (needflag == 0 || a.hf(h, needflag) || a.cont_has(e, needflag))
+        {
+            return h
+        }
+        h = a.store.homonym(h)
+    }
+    NONE
+}
+
+/// `isSubset(key, word + start)`: a NUL ends the word.
+@inline
+fn key_starts(key: [u8], word: [u8], start: u64) -> bool {
+    let n = key.len()
+    if start + n > word.len() {
+        return false
+    }
+    for i in 0..n {
+        let c = word[start + i]
+        if key[i] != c && (key[i] != '.' || c == 0) {
+            return false
+        }
+    }
+    true
+}
+
+/// `isRevSubset`: whether the reversed key matches backwards from the end of `w`.
+@inline
+fn key_ends(key: [u8], w: [u8]) -> bool {
+    let n = key.len()
+    let m = w.len()
+    if n > m {
+        return false
+    }
+    for i in 0..n {
+        if key[i] != w[m - 1 - i] && key[i] != '.' {
+            return false
+        }
+    }
+    true
+}
+
+fn AffixMgr.trace_avoid(a: AffixMgr, mut st: St, avoidflag: u16, h: u32) {
+    if st.traced() {
+        st.tr.depth += 1
+        a.trace_test(
+            mut st, "avoidflag", avoidflag, "dic", a.store.astr(h),
+            "fail, the caller is skipping stems with this flag",
+        )
+        st.tr.depth -= 1
+    }
+}
+
+/// Tries one prefix that fits the start of the word.
+fn AffixMgr.try_prefix(
+    a: AffixMgr, mut st: St, p: u32, word: [u8], start: u64, len: u64, in_compound: u8, needflag: u16,
+    avoidflag: u16, mut candidates: u64,
+) -> u32 {
+    let e = a.pfx.ents[p.to_u64()]
+    if (in_compound == IN_CPD_NOT && a.cont_has(e, a.onlyincompound))
+        || (in_compound == IN_CPD_END && !a.cont_has(e, a.compoundpermitflag))
+    {
+        return NONE
+    }
+    candidates += 1
+    let r = a.pfx_checkword(mut st, p, word, start, len, in_compound, needflag)
+    if r != NONE && avoidflag != 0 && a.hf(r, avoidflag) {
+        a.trace_avoid(mut st, avoidflag, r)
+        return NONE
+    }
+    if r != NONE {
+        st.pfx = p
+    }
+    r
+}
+
+pub fn AffixMgr.prefix_check(
+    a: AffixMgr, mut st: St, word: [u8], start: u64, len: u64, in_compound: u8, needflag: u16, avoidflag: u16,
+) -> u32 {
+    st.pfx = NONE
+    st.pfxappnd = NONE
+    st.sfxappnd = NONE
+    st.sfxextra = false
+    let cand: u64 = 0
+    let p = a.pfx.start[0]
+    while p != NONE {
+        let r = a.try_prefix(mut st, p, word, start, len, in_compound, needflag, avoidflag, mut cand)
+        if r != NONE {
+            return r
+        }
+        p = a.pfx.ents[p.to_u64()].next
+    }
+    let tail = if start < word.len() { word[start..word.len()] } else { word[0..0] }
+    let head = first8(tail)
+    p = a.pfx_seek(a.pfx.start[at0(word, start).to_u64()], head, tail)
+    while p != NONE {
+        let e = a.pfx.ents[p.to_u64()]
+        let r = a.try_prefix(mut st, p, word, start, len, in_compound, needflag, avoidflag, mut cand)
+        if r != NONE {
+            return r
+        }
+        p = a.pfx_seek(e.nexteq, head, tail)
+    }
+    if cand == 0 && st.traced() {
+        st.emit([v("pfx \""), word[start..start + len].to_vec(), v("\" candidates=0")])
+    }
+    NONE
+}
+
+pub fn AffixMgr.prefix_check_twosfx(
+    a: AffixMgr, mut st: St, word: [u8], start: u64, len: u64, in_compound: u8, needflag: u16,
+) -> u32 {
+    st.pfx = NONE
+    st.sfxappnd = NONE
+    st.sfxextra = false
+    let p = a.pfx.start[0]
+    while p != NONE {
+        let r = a.pfx_check_twosfx(mut st, p, word, start, len, in_compound, needflag)
+        if r != NONE {
+            return r
+        }
+        p = a.pfx.ents[p.to_u64()].next
+    }
+    let tail = if start < word.len() { word[start..word.len()] } else { word[0..0] }
+    let head = first8(tail)
+    p = a.pfx_seek(a.pfx.start[at0(word, start).to_u64()], head, tail)
+    while p != NONE {
+        let e = a.pfx.ents[p.to_u64()]
+        let r = a.pfx_check_twosfx(mut st, p, word, start, len, in_compound, needflag)
+        if r != NONE {
+            st.pfx = p
+            return r
+        }
+        p = a.pfx_seek(e.nexteq, head, tail)
+    }
+    NONE
+}
+
+/// Distinct newline-separated records in the order they first came.
+struct Records {
+    seen: Map<Vec<u8>, bool>
+    text: Vec<u8>
+}
+
+fn Records.new() -> Records {
+    Records { seen: Map.new(), text: [] }
+}
+
+fn Records.add(mut r: Records, more: [u8]) {
+    let at: u64 = 0
+    while at < more.len() {
+        let end = std.bytes.find_byte(more, at, more.len(), '\n')
+        if end > at {
+            let rec = more[at..end].to_vec()
+            if !r.seen.contains(rec) {
+                r.text.push_bytes(rec)
+                r.text.push('\n')
+                r.seen.insert(rec, true)
+            }
+        }
+        at = end + 1
+    }
+}
+
+fn AffixMgr.prefix_check_morph(
+    a: AffixMgr, mut st: St, word: [u8], start: u64, len: u64, in_compound: u8, needflag: u16,
+) -> Vec<u8> {
+    let res = Records.new()
+    st.pfx = NONE
+    st.sfxappnd = NONE
+    st.sfxextra = false
+    let p = a.pfx.start[0]
+    while p != NONE {
+        res.add(a.pfx_check_morph(mut st, p, word, start, len, in_compound, needflag))
+        p = a.pfx.ents[p.to_u64()].next
+    }
+    let tail = if start < word.len() { word[start..word.len()] } else { word[0..0] }
+    let head = first8(tail)
+    p = a.pfx_seek(a.pfx.start[at0(word, start).to_u64()], head, tail)
+    while p != NONE {
+        let e = a.pfx.ents[p.to_u64()]
+        let got = a.pfx_check_morph(mut st, p, word, start, len, in_compound, needflag)
+        if got.len() > 0 && (in_compound != IN_CPD_NOT || !a.cont_has(e, a.onlyincompound)) {
+            res.add(got)
+            st.pfx = p
+        }
+        p = a.pfx_seek(e.nexteq, head, tail)
+    }
+    res.text
+}
+
+fn AffixMgr.prefix_check_twosfx_morph(
+    a: AffixMgr, mut st: St, word: [u8], start: u64, len: u64, in_compound: u8, needflag: u16,
+) -> Vec<u8> {
+    let res = Records.new()
+    st.pfx = NONE
+    st.sfxappnd = NONE
+    st.sfxextra = false
+    let p = a.pfx.start[0]
+    while p != NONE {
+        res.add(a.pfx_check_twosfx_morph(mut st, p, word, start, len, in_compound, needflag))
+        p = a.pfx.ents[p.to_u64()].next
+    }
+    let tail = if start < word.len() { word[start..word.len()] } else { word[0..0] }
+    let head = first8(tail)
+    p = a.pfx_seek(a.pfx.start[at0(word, start).to_u64()], head, tail)
+    while p != NONE {
+        let e = a.pfx.ents[p.to_u64()]
+        let got = a.pfx_check_twosfx_morph(mut st, p, word, start, len, in_compound, needflag)
+        if got.len() > 0 {
+            res.add(got)
+            st.pfx = p
+        }
+        p = a.pfx_seek(e.nexteq, head, tail)
+    }
+    res.text
+}
+
+/// `suffix_applicable`; it writes trace records only when `t` is set.
+@inline
+fn AffixMgr.suffix_applicable(
+    a: AffixMgr, mut st: St, p: u32, s: u32, marks: u8, cclass: u16, in_compound: u8, t: bool,
+) -> bool {
+    if in_compound == IN_CPD_BEGIN && !(a.compoundpermitflag != 0 && (marks & CONT_PERMIT) != 0) {
+        if t {
+            a.trace_test(
+                mut st, "compoundpermit", a.compoundpermitflag, "sfx-cont", a.cont(a.sfx.ents[s.to_u64()]),
+                "fail, a suffix at the start of a compound needs this flag",
+            )
+        }
+        return false
+    }
+    if a.circumfix != 0 {
+        let in_prefix = p != NONE && (a.pfx.ents[p.to_u64()].marks & CONT_CIRCUMFIX) != 0
+        let in_suffix = (marks & CONT_CIRCUMFIX) != 0
+        if t {
+            a.trace_circumfix(mut st, p, s, in_prefix, in_suffix)
+        }
+        if in_prefix != in_suffix {
+            return false
+        }
+    }
+    if (marks & CONT_ANY) == 0 {
+        return true
+    }
+    if in_compound == IN_CPD_NOT && (marks & CONT_ONLYINCOMPOUND) != 0 {
+        if t {
+            a.trace_test(
+                mut st, "onlyincompound", a.onlyincompound, "sfx-cont", a.cont(a.sfx.ents[s.to_u64()]),
+                "fail, this suffix is only allowed inside a compound",
+            )
+        }
+        return false
+    }
+    if cclass == 0 && (marks & CONT_NEEDAFFIX) != 0
+        && !(p != NONE && (a.pfx.ents[p.to_u64()].marks & CONT_NEEDAFFIX) == 0)
+    {
+        if t {
+            a.trace_test(
+                mut st, "needaffix", a.needaffix, "sfx-cont", a.cont(a.sfx.ents[s.to_u64()]),
+                "fail, this suffix needs a further affix and has none",
+            )
+        }
+        return false
+    }
+    true
+}
+
+/// Names a rule that the suffix conditions turned away, and why.
+fn AffixMgr.report_refused(
+    a: AffixMgr, mut st: St, p: u32, s: u32, cclass: u16, in_compound: u8, mut candidates: u64,
+) {
+    if st.traced() {
+        candidates += 1
+        let e = a.sfx.ents[s.to_u64()]
+        a.trace_affix(mut st, "sfx", e, true)
+        st.tr.depth += 1
+        a.suffix_applicable(mut st, p, s, e.marks, cclass, in_compound, true)
+        st.tr.depth -= 1
+    }
+}
+
+fn report_empty(mut st: St, word: [u8], sfxopts: u8, candidates: u64) {
+    if candidates == 0 && st.traced() {
+        let x = if (sfxopts & AE_XPRODUCT) != 0 { " xprod=Y" } else { "" }
+        st.emit([v("sfx \""), word.to_vec(), v("\" candidates=0$x")])
+    }
+}
+
+pub fn AffixMgr.suffix_check(
+    a: AffixMgr, mut st: St, word: [u8], start: u64, len: u64, sfxopts: u8, p: u32, cclass: u16, needflag: u16,
+    in_compound: u8, avoidflag: u16,
+) -> u32 {
+    let cand: u64 = 0
+    let t = st.traced()
+    let bad: u16 = if in_compound != IN_CPD_NOT { 0 } else { a.onlyincompound }
+    let last: (u64, u32) = (NPOS, NONE)
+    let w = word[start..start + len]
+    let s = a.sfx.start[0]
+    while s != NONE {
+        let e = a.sfx.ents[s.to_u64()]
+        if cclass == 0 || e.contlen > 0 {
+            if a.suffix_applicable(mut st, p, s, e.marks, cclass, in_compound, false) {
+                cand += 1
+                let r = a.sfx_checkword(mut st, s, word, start, len, sfxopts, p, cclass, needflag, bad, mut last)
+                if r != NONE && avoidflag != 0 && a.hf(r, avoidflag) {
+                    a.trace_avoid(mut st, avoidflag, r)
+                    r = NONE
+                }
+                if r != NONE {
+                    st.sfx = s
+                    return r
+                }
+            } else {
+                a.report_refused(mut st, p, s, cclass, in_compound, mut cand)
+            }
+        }
+        s = e.next
+    }
+    if len == 0 {
+        report_empty(mut st, w, sfxopts, cand)
+        return NONE
+    }
+    let tail = last8(w)
+    s = a.sfx_seek(a.sfx.start[w[len - 1].to_u64()], tail, w)
+    while s != NONE {
+        let marks = a.sfx.hops[s.to_u64()].marks
+        if !a.suffix_applicable(mut st, p, s, marks, cclass, in_compound, false) {
+            if t {
+                a.report_refused(mut st, p, s, cclass, in_compound, mut cand)
+            }
+        } else if in_compound != IN_CPD_END || p != NONE || (marks & CONT_ONLYINCOMPOUND) == 0 {
+            cand += 1
+            let r = a.sfx_checkword(mut st, s, word, start, len, sfxopts, p, cclass, needflag, bad, mut last)
+            if r != NONE && avoidflag != 0 && a.hf(r, avoidflag) {
+                a.trace_avoid(mut st, avoidflag, r)
+                r = NONE
+            }
+            if r != NONE {
+                let e = a.sfx.ents[s.to_u64()]
+                let key = a.str(e.key, e.applen)
+                st.sfx = s
+                st.sfxflag = e.flag
+                if e.contlen == 0 {
+                    st.sfxappnd = s
+                } else if a.langnum == LANG_HU && key.len() > 0 && key[0] == 'i' && at0(key, 1) != 'y'
+                    && at0(key, 1) != 't'
+                {
+                    st.sfxextra = true
+                }
+                return r
+            }
+        }
+        s = a.sfx_seek(a.sfx.hops[s.to_u64()].nexteq, tail, w)
+    }
+    report_empty(mut st, w, sfxopts, cand)
+    NONE
+}
+
+pub fn AffixMgr.suffix_check_twosfx(
+    a: AffixMgr, mut st: St, word: [u8], start: u64, len: u64, sfxopts: u8, p: u32, needflag: u16,
+) -> u32 {
+    let s = a.sfx.start[0]
+    while s != NONE {
+        let e = a.sfx.ents[s.to_u64()]
+        if a.contclasses[e.flag.to_u64()] {
+            let r = a.sfx_check_twosfx(mut st, s, word, start, len, sfxopts, p, needflag)
+            if r != NONE {
+                return r
+            }
+        }
+        s = e.next
+    }
+    if len == 0 {
+        return NONE
+    }
+    let w = word[start..start + len]
+    let tail = last8(w)
+    s = a.sfx_seek(a.sfx.start[w[len - 1].to_u64()], tail, w)
+    while s != NONE {
+        let e = a.sfx.ents[s.to_u64()]
+        if a.contclasses[e.flag.to_u64()] {
+            let r = a.sfx_check_twosfx(mut st, s, word, start, len, sfxopts, p, needflag)
+            if r != NONE {
+                st.sfxflag = e.flag
+                if e.contlen == 0 {
+                    st.sfxappnd = s
+                }
+                return r
+            }
+        }
+        s = a.sfx_seek(e.nexteq, tail, w)
+    }
+    NONE
+}
+
+fn AffixMgr.suffix_check_twosfx_morph(
+    a: AffixMgr, mut st: St, word: [u8], start: u64, len: u64, sfxopts: u8, p: u32, needflag: u16,
+) -> Vec<u8> {
+    let res = Records.new()
+    let s = a.sfx.start[0]
+    while s != NONE {
+        let e = a.sfx.ents[s.to_u64()]
+        if a.contclasses[e.flag.to_u64()] {
+            let got = a.sfx_check_twosfx_morph(mut st, s, word, start, len, sfxopts, p, needflag)
+            if got.len() > 0 {
+                let an: Vec<u8> = []
+                if p != NONE {
+                    a.push_pfx_morph(mut an, p)
+                }
+                an.push_bytes(got)
+                a.push_sfx_morph(mut an, e)
+                res.add(an)
+            }
+        }
+        s = e.next
+    }
+    if len == 0 {
+        return []
+    }
+    let w = word[start..start + len]
+    let tail = last8(w)
+    s = a.sfx_seek(a.sfx.start[w[len - 1].to_u64()], tail, w)
+    while s != NONE {
+        let e = a.sfx.ents[s.to_u64()]
+        if a.contclasses[e.flag.to_u64()] {
+            let got = a.sfx_check_twosfx_morph(mut st, s, word, start, len, sfxopts, p, needflag)
+            if got.len() > 0 {
+                st.sfxflag = e.flag
+                if e.contlen == 0 {
+                    st.sfxappnd = s
+                }
+                let tail: Vec<u8> = []
+                a.push_sfx_morph(mut tail, e)
+                strlinecat(mut got, tail)
+                res.add(got)
+            }
+        }
+        s = a.sfx_seek(e.nexteq, tail, w)
+    }
+    res.text
+}
+
+/// The prefix's morphological data and a blank, or its flag.
+fn AffixMgr.push_pfx_morph(a: AffixMgr, mut r: Vec<u8>, p: u32) {
+    let e = a.pfx.ents[p.to_u64()]
+    if e.morph != NONE {
+        r.push_bytes(a.store.str_at(e.morph))
+        r.push(' ')
+    } else {
+        a.debugflag(mut r, e.flag)
+    }
+}
+
+/// A blank and the suffix's morphological data, or its flag.
+fn AffixMgr.push_sfx_morph(a: AffixMgr, mut r: Vec<u8>, e: Aff) {
+    if e.morph != NONE {
+        r.push(' ')
+        r.push_bytes(a.store.str_at(e.morph))
+    } else {
+        a.debugflag(mut r, e.flag)
+    }
+}
+
+/// The analyses that suffix `s` gives `word`, appended to `r`.
+fn AffixMgr.sfx_morph_one(
+    a: AffixMgr, mut st: St, mut r: Vec<u8>, s: u32, e: Aff, word: [u8], start: u64, len: u64, sfxopts: u8, p: u32,
+    cclass: u16, needflag: u16, in_compound: u8,
+) {
+    if !a.suffix_applicable(mut st, p, s, e.marks, cclass, in_compound, false) {
+        return
+    }
+    let last: (u64, u32) = (NPOS, NONE)
+    let h = a.sfx_checkword(mut st, s, word, start, len, sfxopts, p, cclass, needflag, 0, mut last)
+    while h != NONE {
+        if p != NONE {
+            a.push_pfx_morph(mut r, p)
+        }
+        if a.complexprefixes {
+            r.push_bytes(a.store.data(h))
+        }
+        a.append_morph_stem(mut r, h)
+        if !a.complexprefixes && a.store.has_data(h) {
+            r.push(' ')
+            r.push_bytes(a.store.data(h))
+        }
+        a.push_sfx_morph(mut r, e)
+        r.push('\n')
+        h = a.sfx_next_homonym(e, h, sfxopts, p, cclass, needflag)
+    }
+}
+
+pub fn AffixMgr.suffix_check_morph(
+    a: AffixMgr, mut st: St, word: [u8], start: u64, len: u64, sfxopts: u8, p: u32, cclass: u16, needflag: u16,
+    in_compound: u8,
+) -> Vec<u8> {
+    let r: Vec<u8> = []
+    let s = a.sfx.start[0]
+    while s != NONE {
+        let e = a.sfx.ents[s.to_u64()]
+        if cclass == 0 || e.contlen > 0 {
+            a.sfx_morph_one(mut st, mut r, s, e, word, start, len, sfxopts, p, cclass, needflag, in_compound)
+        }
+        s = e.next
+    }
+    if len == 0 {
+        return []
+    }
+    let w = word[start..start + len]
+    let tail = last8(w)
+    s = a.sfx_seek(a.sfx.start[w[len - 1].to_u64()], tail, w)
+    while s != NONE {
+        let e = a.sfx.ents[s.to_u64()]
+        a.sfx_morph_one(mut st, mut r, s, e, word, start, len, sfxopts, p, cclass, needflag, in_compound)
+        s = a.sfx_seek(e.nexteq, tail, w)
+    }
+    r
+}
+
+/// `suffix_check_morph` of what is left once a first suffix is gone; each distinct check runs once.
+fn AffixMgr.second_suffix_check_morph(
+    a: AffixMgr, mut st: St, word: [u8], sfxopts: u8, p: u32, cclass: u16, needflag: u16,
+) -> Vec<u8> {
+    let key = word.to_vec()
+    key.push(sfxopts)
+    key.push_u32_le(p)
+    key.push_u16_le(cclass)
+    key.push_u16_le(needflag)
+    if st.memo.get_view(key) is .Some(got) {
+        return got.to_owned()
+    }
+    let res = Records.new()
+    res.add(a.suffix_check_morph(mut st, word, 0, word.len(), sfxopts, p, cclass, needflag, 0))
+    st.memo.insert(key, res.text.clone())
+    res.text
+}
+
+/// Checks a word with affixes; `st.pfx` and `st.sfx` name them unless `cleared` upstream.
+/// `found` receives the affixes that built the word, as `found_pfx` and `found_sfx` do.
+pub fn AffixMgr.affix_check(
+    a: AffixMgr, mut st: St, word: [u8], start: u64, len: u64, needflag: u16, in_compound: u8, avoidflag: u16,
+    mut found: (u32, u32),
+) -> u32 {
+    let r = a.prefix_check(mut st, word, start, len, in_compound, needflag, avoidflag)
+    if r != NONE {
+        a.report_form(mut st, word[start..start + len], r, mut found)
+        return r
+    }
+    r = a.suffix_check(mut st, word, start, len, 0, NONE, 0, needflag, in_compound, avoidflag)
+    if a.havecontclass {
+        if r != NONE {
+            a.report_form(mut st, word[start..start + len], r, mut found)
+        }
+        st.sfx = NONE
+        st.pfx = NONE
+        if r != NONE {
+            return r
+        }
+        r = a.suffix_check_twosfx(mut st, word, start, len, 0, NONE, needflag)
+        if r == NONE {
+            r = a.prefix_check_twosfx(mut st, word, start, len, IN_CPD_NOT, needflag)
+        }
+    }
+    a.report_form(mut st, word[start..start + len], r, mut found)
+    r
+}
+
+@inline
+fn AffixMgr.report_form(a: AffixMgr, mut st: St, w: [u8], h: u32, mut found: (u32, u32)) {
+    if h == NONE {
+        return
+    }
+    if st.traced() {
+        a.trace_form(mut st, w, a.store.word(h))
+    }
+    found = (st.pfx, st.sfx)
+}
+
+pub fn AffixMgr.affix_check_morph(
+    a: AffixMgr, mut st: St, word: [u8], start: u64, len: u64, needflag: u16, in_compound: u8,
+) -> Vec<u8> {
+    let res = Records.new()
+    res.add(a.prefix_check_morph(mut st, word, start, len, in_compound, 0))
+    res.add(a.suffix_check_morph(mut st, word, start, len, 0, NONE, 0, needflag, in_compound))
+    if a.havecontclass {
+        st.sfx = NONE
+        st.pfx = NONE
+        res.add(a.suffix_check_twosfx_morph(mut st, word, start, len, 0, NONE, needflag))
+        res.add(a.prefix_check_twosfx_morph(mut st, word, start, len, IN_CPD_NOT, needflag))
+    }
+    res.text
+}
+
+/// The suffix fields of a description: derivational `ds:`, inflectional `is:` and terminal `ts:`.
+struct Fields {
+    // start and first letter of each, in order
+    at: Vec<(u64, u8)>
+    // the end of the first line, or NPOS
+    nl: u64
+}
+
+fn Fields.of(s: [u8]) -> Fields {
+    let f = Fields { at: [], nl: NPOS }
+    f.scan(s, 0)
+    f
+}
+
+/// Adds what is in `s` from `from` on.
+fn Fields.scan(mut f: Fields, s: [u8], from: u64) {
+    let n = s.len()
+    for k in from..n {
+        let c = s[k]
+        if c == ':' {
+            if k >= from + 2 && s[k - 1] == 's' && (s[k - 2] == 'd' || s[k - 2] == 'i' || s[k - 2] == 't') {
+                f.at.push((k - 2, s[k - 2]))
+            }
+        } else if c == '\n' && f.nl == NPOS {
+            f.nl = k
+        }
+    }
+}
+
+fn Fields.first(f: Fields, kind: u8, from: u64) -> u64 {
+    for x in f.at {
+        if x.1 == kind && x.0 >= from {
+            return x.0
+        }
+    }
+    NPOS
+}
+
+/// Where the first derivational, inflectional or terminal suffix field starts at or after `from`,
+/// within the first line; `term` tells whether only the terminal kind was left to try.
+fn Fields.next(f: Fields, from: u64, mut term: bool) -> u64 {
+    let r = f.first('d', from)
+    if r == NPOS || f.nl < r {
+        r = f.first('i', from)
+    }
+    if r == NPOS || f.nl < r {
+        r = f.first('t', from)
+        term = true
+    }
+    r
+}
+
+fn ends_field(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\t' || c == 0
+}
+
+/// Compares suffix fields: 0 equal, 1 maybe equal after one more suffix, -1 different. `sf` and `tf` are the
+/// fields of `s` and `t`.
+fn morphcmp(s: [u8], sf: Fields, t: [u8], tf: Fields) -> i32 {
+    let sl = sf.nl
+    let tl = tf.nl
+    let term = false
+    let unused = false
+    let se = false
+    let te = false
+    let i = sf.next(0, mut term)
+    let j = tf.next(0, mut unused)
+    while i != NPOS && j != NPOS && sl > i && tl > j {
+        i += MORPH_TAG_LEN
+        j += MORPH_TAG_LEN
+        se = false
+        te = false
+        if at0(s, i) == 0 && at0(t, j) == 0 {
+            se = true
+            te = true
+        }
+        while at0(s, i) == at0(t, j) && !se && !te {
+            i += 1
+            j += 1
+            se = ends_field(at0(s, i))
+            te = ends_field(at0(t, j))
+        }
+        if !se || !te {
+            return if term { 1 } else { -1 }
+        }
+        term = false
+        i = sf.next(i, mut term)
+        j = tf.next(j, mut unused)
+    }
+    if i == NPOS && j == NPOS && se && te { 0 } else { 1 }
+}
+
+/// Generates a form of `ts` whose suffix fields match `target`; empty when there is none.
+/// `ap` is a span of `Store.flags`.
+pub fn AffixMgr.morphgen(
+    a: AffixMgr, ts: [u8], ap: [u16], morph: [u8], target: [u8], level: u8, avoidflag: u16,
+) -> Vec<u8> {
+    a.morphgen_to(ts, ap, morph, Fields.of(morph), target, Fields.of(target), level, avoidflag)
+}
+
+fn AffixMgr.morphgen_to(
+    a: AffixMgr, ts: [u8], ap: [u16], morph: [u8], mf: Fields, target: [u8], tf: Fields, level: u8,
+    avoidflag: u16,
+) -> Vec<u8> {
+    if sorted_has(ap, a.substandard) {
+        return []
+    }
+    if morphcmp(morph, mf, target, tf) == 0 {
+        return ts.to_vec()
+    }
+    let base: Vec<u8> = []
+    let sf = Fields { at: [], nl: NPOS }
+    if mf.first('i', 0) != NPOS || mf.first('d', 0) != NPOS {
+        base.push_bytes(morph)
+        base.push(' ')
+        sf.at = mf.at.clone()
+        sf.nl = mf.nl
+    }
+    let fields = sf.at.len()
+    let base_nl = sf.nl
+    let stem = base.clone()
+    for f in ap {
+        if avoidflag != 0 && f == avoidflag {
+            continue
+        }
+        let s = a.sfx.flag[(f & 255).to_u64()]
+        while s != NONE {
+            let e = a.sfx.ents[s.to_u64()]
+            s = e.flgnxt
+            if e.flag != f || e.morph == NONE || a.cont_has(e, a.substandard) {
+                continue
+            }
+            stem.truncate(base.len())
+            stem.push_bytes(a.store.str_at(e.morph))
+            sf.at.truncate(fields)
+            sf.nl = base_nl
+            sf.scan(stem, base.len())
+            let c = morphcmp(stem, sf, target, tf)
+            if c == 0 {
+                let w = a.sfx_add(e, ts)
+                if w.len() > 0 {
+                    let h = a.dics[0].lookup(a.store, w)
+                    if h == NONE || !(a.hf(h, a.forbiddenword) || a.hf(h, ONLYUPCASEFLAG)) {
+                        return w
+                    }
+                }
+            }
+            if level == 0 && c == 1 && e.contlen > 0 {
+                let w = a.sfx_add(e, ts)
+                if w.len() > 0 {
+                    let w2 = a.morphgen_to(w, a.cont(e), stem, sf, target, tf, 1, e.flag)
+                    if w2.len() > 0 {
+                        return w2
+                    }
+                }
+            }
+        }
+    }
+    []
+}
+
+/// A form that `expand_rootword` made; `orig` is the real word behind a phonetic one.
+pub struct Guess {
+    word: Vec<u8>
+    allow: bool
+    orig: Option<Vec<u8>>
+}
+
+fn AffixMgr.unfit_guess(a: AffixMgr, e: Aff) -> bool {
+    e.contlen > 0
+        && ((a.needaffix != 0 && a.cont_has(e, a.needaffix)) || (a.circumfix != 0 && a.cont_has(e, a.circumfix))
+            || (a.onlyincompound != 0 && a.cont_has(e, a.onlyincompound)))
+}
+
+/// Forms of root `h` whose affixes also occur in `bad`, at most `maxn`.
+pub fn AffixMgr.expand_rootword(a: AffixMgr, h: u32, maxn: u64, bad: [u8], phon: Option<[u8]>) -> Vec<Guess> {
+    let r: Vec<Guess> = []
+    let ts = a.store.word(h)
+    let ap = a.store.astr(h)
+    let badl = bad.len()
+    if !((a.needaffix != 0 && a.hf(h, a.needaffix)) || (a.onlyincompound != 0 && a.hf(h, a.onlyincompound))) {
+        r.push(Guess { word: ts.to_vec(), allow: false, orig: .None })
+        if phon is .Some(ph) {
+            r.push(Guess { word: ph.to_vec(), allow: false, orig: .Some(ts.to_vec()) })
+        }
+    }
+    for f in ap {
+        let s = a.sfx.flag[(f & 255).to_u64()]
+        while s != NONE {
+            let e = a.sfx.ents[s.to_u64()]
+            s = e.flgnxt
+            let app = a.str(e.appnd, e.applen)
+            if e.flag != f || !(app.len() == 0 || (badl > app.len() && std.bytes.ends_with(bad, app)))
+                || a.unfit_guess(e)
+            {
+                continue
+            }
+            let w = a.sfx_add(e, ts)
+            if w.len() > 0 && r.len() < maxn {
+                let pw: Option<Vec<u8>> = .None
+                if phon is .Some(ph) {
+                    if r.len() + 1 < maxn {
+                        let x = ph.to_vec()
+                        x.push_bytes(app)
+                        pw = .Some(x)
+                    }
+                }
+                if move pw is .Some(x) {
+                    r.push(Guess { word: w.clone(), allow: (e.opts & AE_XPRODUCT) != 0, orig: .None })
+                    r.push(Guess { word: x, allow: false, orig: .Some(w) })
+                } else {
+                    r.push(Guess { word: w, allow: (e.opts & AE_XPRODUCT) != 0, orig: .None })
+                }
+            }
+        }
+    }
+    let n = r.len()
+    for j in 1..std.num.max(n, 1) {
+        if !r[j].allow {
+            continue
+        }
+        for f in ap {
+            let p = a.pfx.flag[(f & 255).to_u64()]
+            while p != NONE {
+                let e = a.pfx.ents[p.to_u64()]
+                p = e.flgnxt
+                if e.flag == f && (e.opts & AE_XPRODUCT) != 0 && a.pfx_in(e, bad) {
+                    let w = a.pfx_add(e, r[j].word)
+                    if w.len() > 0 && r.len() < maxn {
+                        r.push(Guess { word: w, allow: true, orig: .None })
+                    }
+                }
+            }
+        }
+    }
+    for f in ap {
+        let p = a.pfx.flag[(f & 255).to_u64()]
+        while p != NONE {
+            let e = a.pfx.ents[p.to_u64()]
+            p = e.flgnxt
+            if e.flag == f && a.pfx_in(e, bad) && !a.unfit_guess(e) {
+                let w = a.pfx_add(e, ts)
+                if w.len() > 0 && r.len() < maxn {
+                    r.push(Guess { word: w, allow: (e.opts & AE_XPRODUCT) != 0, orig: .None })
+                }
+            }
+        }
+    }
+    r
+}
+
+/// Whether the prefix is empty or starts a longer `bad`.
+fn AffixMgr.pfx_in(a: AffixMgr, e: Aff, bad: [u8]) -> bool {
+    let app = a.str(e.appnd, e.applen)
+    app.len() == 0 || (bad.len() > app.len() && starts(bad, app))
+}
+
+/// Forms of `root` with each suffix whose flag is in `suff`.
+pub fn AffixMgr.get_suffix_words(a: AffixMgr, mut st: St, suff: [u16], root: [u8]) -> Vec<Vec<u8>> {
+    let r: Vec<Vec<u8>> = []
+    for i in 0u64..256u64 {
+        let s = a.sfx.start[i]
+        while s != NONE {
+            let e = a.sfx.ents[s.to_u64()]
+            for f in suff {
+                if f == e.flag {
+                    let w = root.to_vec()
+                    w.push_bytes(a.str(e.appnd, e.applen))
+                    let last: (u64, u32) = (NPOS, NONE)
+                    if a.sfx_checkword(mut st, s, w, 0, w.len(), 0, NONE, 0, 0, 0, mut last) != NONE {
+                        r.push(w)
+                    }
+                }
+            }
+            s = e.next
+        }
+    }
+    r
+}

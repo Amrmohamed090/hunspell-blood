@@ -1,0 +1,1300 @@
+// Port of the compound word checks of Hunspell 1.7.6 src/hunspell/affixmgr.cxx.
+// Upstream cuts its working copy `st` with a NUL at the split; here the first word is the slice `st[0..i]`.
+namespace hunspell
+
+pub const SPELL_ORIGCAP: u32 = 32
+pub const SPELL_COMPOUND_2: u32 = 128
+const TIMELIMIT_NS: i64 = 50000000
+const MAXMORPHRESULT: u64 = 4194304
+const MAXCPDWORDS: u64 = 100
+
+/// Where a compound search stands: the scalar arguments of `compound_check`.
+pub struct Cpd {
+    wordnum: i32 = 0
+    numsyl: i32 = 0
+    wnum: u64 = 0
+    // whether a COMPOUNDRULE match is under way in `St.rwords`
+    words: bool = false
+    hu: bool = false
+    is_sug: bool = false
+    info: u32 = 0
+}
+
+@inline
+pub fn now() -> i64 {
+    std.perf.now_ns().to_i64()
+}
+
+@inline
+fn St.over_time(st: St) -> bool {
+    st.cpd_over || now() - st.cpd_start > TIMELIMIT_NS
+}
+
+fn St.start_clock(mut st: St, wnum: u64) {
+    let t = now()
+    if wnum == 0 {
+        st.cpd_start = t
+        st.cpd_over = false
+    } else if t - st.cpd_start > TIMELIMIT_NS {
+        st.cpd_over = true
+    }
+}
+
+pub fn AffixMgr.candidate_check(a: AffixMgr, mut st: St, word: [u8]) -> bool {
+    let f = (NONE, NONE)
+    a.lookup(word) != NONE || a.affix_check(mut st, word, 0, word.len(), 0, IN_CPD_NOT, 0, mut f) != NONE
+}
+
+/// Whether a REP substitution turns the compound into a known word.
+fn AffixMgr.cpdrep_check(a: AffixMgr, mut st: St, word: [u8]) -> bool {
+    if word.len() < 2 {
+        return false
+    }
+    let cand: Vec<u8> = []
+    for r in a.dics[0].reptable {
+        if st.over_time() {
+            st.cpd_over = true
+            return false
+        }
+        if r.out[0].len() == 0 {
+            continue
+        }
+        let at = find_from(word, r.pattern, 0)
+        while at != NPOS {
+            assign(mut cand, word[0..at])
+            cand.push_bytes(r.out[0])
+            cand.push_bytes(word[at + r.pattern.len()..word.len()])
+            if a.candidate_check(mut st, cand) {
+                return true
+            }
+            at = find_from(word, r.pattern, at + 1)
+        }
+    }
+    false
+}
+
+/// Whether a space somewhere turns the compound into a known word pair.
+fn AffixMgr.cpdwordpair_check(a: AffixMgr, mut st: St, word: [u8]) -> bool {
+    let t = st.traced()
+    let found = false
+    let cand: Vec<u8> = []
+    let n = word.len()
+    st.tr.suppressed += 1
+    if n > 2 {
+        for i in 1..n {
+            if st.over_time() {
+                st.cpd_over = true
+                break
+            }
+            if a.utf8 && is_cont(word[i]) {
+                continue
+            }
+            assign(mut cand, word[0..i])
+            cand.push(' ')
+            cand.push_bytes(word[i..n])
+            if a.candidate_check(mut st, cand) {
+                found = true
+                break
+            }
+        }
+    }
+    st.tr.suppressed -= 1
+    if t {
+        if found {
+            st.emit([v("test wordpair pair=\""), cand, v("\" -> fail, the parts are a known word pair")])
+        } else if !st.cpd_over {
+            st.emit([v("test wordpair -> pass, no space splits this into a known word pair")])
+        }
+    }
+    found
+}
+
+fn AffixMgr.pfx_cont_has(a: AffixMgr, p: u32, flag: u16) -> bool {
+    p != NONE && a.cont_has(a.pfx.ents[p.to_u64()], flag)
+}
+
+fn AffixMgr.sfx_cont_has(a: AffixMgr, s: u32, flag: u16) -> bool {
+    s != NONE && a.cont_has(a.sfx.ents[s.to_u64()], flag)
+}
+
+/// Whether the last affixes found pass `flag` on.
+fn AffixMgr.affixes_have(a: AffixMgr, st: St, flag: u16) -> bool {
+    a.pfx_cont_has(st.pfx, flag) || a.sfx_cont_has(st.sfx, flag)
+}
+
+/// Whether one side of a join has `flag`, from its entry or from the affixes `af` that built it.
+fn AffixMgr.join_has(a: AffixMgr, h: u32, flag: u16, af: (u32, u32)) -> bool {
+    a.hf(h, flag) || a.pfx_cont_has(af.0, flag) || a.sfx_cont_has(af.1, flag)
+}
+
+fn AffixMgr.trace_join(a: AffixMgr, h: u32) -> Vec<u8> {
+    if h == NONE {
+        return v("(none)")
+    }
+    let r = v("\"")
+    r.push_bytes(a.store.word(h))
+    r.push_str("\"/")
+    r.push_bytes(a.trace_flags(a.store.astr(h)))
+    r
+}
+
+fn AffixMgr.trace_cond_flag(a: AffixMgr, f: u16) -> Vec<u8> {
+    if f == 0 { v("(any)") } else { a.trace_flag(f) }
+}
+
+/// Whether a CHECKCOMPOUNDPATTERN row forbids the join at `pos`.
+fn AffixMgr.cpdpat_check(
+    a: AffixMgr, mut st: St, word: [u8], pos: u64, r1: u32, r2: u32, af1: (u32, u32), af2: (u32, u32), traced: bool,
+) -> bool {
+    for i in a.checkcpdtable {
+        let right_text = key_starts(i.pattern2, word, pos)
+        let left_flag = right_text && (i.cond == 0 || a.join_has(r1, i.cond, af1))
+        let right_flag = left_flag && (r2 == NONE || i.cond2 == 0 || a.join_has(r2, i.cond2, af2))
+        let left_text = false
+        if right_flag {
+            let n = i.pattern.len()
+            if n == 0 {
+                left_text = true
+            } else if i.pattern[0] == '0' {
+                let w = a.store.word(r1)
+                left_text = w.len() <= pos && eq(word[pos - w.len()..pos], w)
+            } else {
+                left_text = n <= pos && eq(word[pos - n..pos], i.pattern)
+            }
+        }
+        if traced {
+            let line = v("test cpdpattern left=\"")
+            line.push_bytes(i.pattern)
+            line.push_str("\"/")
+            line.push_bytes(a.trace_cond_flag(i.cond))
+            line.push_str(" right=\"")
+            line.push_bytes(i.pattern2)
+            line.push_str("\"/")
+            line.push_bytes(a.trace_cond_flag(i.cond2))
+            line.push_str(" first=")
+            line.push_bytes(a.trace_join(r1))
+            line.push_str(" second=")
+            line.push_bytes(a.trace_join(r2))
+            if left_text {
+                line.push_str(" -> fail, this pair is forbidden at the join")
+            } else if !right_text {
+                line.push_str(" -> pass, the text after the join does not start with \"")
+                line.push_bytes(i.pattern2)
+                line.push_str("\"")
+            } else if !left_flag {
+                line.push_str(" -> pass, \"")
+                line.push_bytes(a.store.word(r1))
+                line.push_str("\" has no ")
+                line.push_bytes(a.trace_flag(i.cond))
+            } else if !right_flag {
+                line.push_str(" -> pass, \"")
+                line.push_bytes(a.store.word(r2))
+                line.push_str("\" has no ")
+                line.push_bytes(a.trace_flag(i.cond2))
+            } else {
+                line.push_str(" -> pass, the text before the join does not end with \"")
+                line.push_bytes(i.pattern)
+                line.push_str("\"")
+            }
+            st.emit([line])
+        }
+        if left_text {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether upper and lower case meet at the join.
+fn AffixMgr.cpdcase_check(a: AffixMgr, word: [u8], pos: u64) -> bool {
+    if a.utf8 {
+        let p = pos - 1
+        while p > 0 && is_cont(word[p]) {
+            p -= 1
+        }
+        let u: Vec<u16> = []
+        u8_u16(mut u, word[p..word.len()])
+        let x: u16 = if u.len() > 1 { u[1] } else { 0 }
+        let y: u16 = if u.len() > 0 { u[0] } else { 0 }
+        return (a.is_cap(x) || a.is_cap(y)) && x != 45u16 && y != 45u16
+    }
+    let x = word[pos - 1]
+    let y = at0(word, pos)
+    (cs_case(a.cs, x) || cs_case(a.cs, y)) && x != '-' && y != '-'
+}
+
+fn AffixMgr.is_cap(a: AffixMgr, c: u16) -> bool {
+    uni_upper(c, a.langnum) == c && uni_lower(c, a.langnum) != c
+}
+
+/// A metacharacter to come back to while matching a COMPOUNDRULE.
+struct Meta {
+    pp: u64
+    wp: i64
+    num: i64
+}
+
+fn is_meta(rule: Vec<u16>, at: u64) -> bool {
+    at < rule.len() && (rule[at] == 42u16 || rule[at] == 63u16)
+}
+
+/// Whether the roots so far, with `rv` as number `wnum`, can start (or with `all`, are) a COMPOUNDRULE.
+/// `has_def` tells whether a new match may start here.
+fn AffixMgr.defcpd_check(
+    a: AffixMgr, mut st: St, mut words: bool, wnum: u64, rv: u32, has_def: bool, all: bool,
+) -> bool {
+    let w = false
+    if !words {
+        if !has_def {
+            return false
+        }
+        w = true
+        words = true
+    }
+    if wnum < MAXCPDWORDS {
+        st.rwords[wnum] = rv
+        if a.defcpd_match(st.rwords, wnum.to_i64(), rv, all) {
+            return true
+        }
+        st.rwords[wnum] = NONE
+    }
+    if w {
+        words = false
+    }
+    false
+}
+
+fn AffixMgr.word_has(a: AffixMgr, ws: Vec<u32>, at: i64, flag: u16) -> bool {
+    let h = ws[at.to_u64()]
+    h != NONE && a.hf(h, flag)
+}
+
+fn AffixMgr.defcpd_match(a: AffixMgr, ws: Vec<u32>, wnum: i64, rv: u32, all: bool) -> bool {
+    let ok = false
+    for r in a.defcpdtable {
+        for f in r {
+            if f != 42u16 && f != 63u16 && a.hf(rv, f) {
+                ok = true
+                break
+            }
+        }
+    }
+    if !ok {
+        return false
+    }
+    let bts: Vec<Meta> = []
+    for r in a.defcpdtable {
+        let n = r.len()
+        let pp: u64 = 0
+        let wp: i64 = 0
+        let ok2 = true
+        ok = true
+        bts.clear()
+        while true {
+            while pp < n && wp <= wnum {
+                if is_meta(r, pp + 1) {
+                    let wend = if r[pp + 1] == 63u16 { wp } else { wnum }
+                    ok2 = true
+                    pp += 2
+                    let from = wp
+                    while wp <= wend {
+                        if !a.word_has(ws, wp, r[pp - 2]) {
+                            ok2 = false
+                            break
+                        }
+                        wp += 1
+                    }
+                    if wp <= wnum {
+                        ok2 = false
+                    }
+                    if wp > from {
+                        bts.push(Meta { pp: pp, wp: from, num: wp - from })
+                    }
+                    if ok2 {
+                        break
+                    }
+                } else {
+                    ok2 = true
+                    if !a.word_has(ws, wp, r[pp]) {
+                        ok = false
+                        break
+                    }
+                    pp += 1
+                    wp += 1
+                    if n == pp && wp <= wnum {
+                        ok = false
+                    }
+                }
+            }
+            if ok && ok2 {
+                let q = pp
+                while q < n && is_meta(r, q + 1) {
+                    q += 2
+                }
+                if n <= q {
+                    return true
+                }
+            }
+            // backtrack
+            while bts.len() > 0 {
+                let k = bts.len() - 1
+                ok = true
+                bts[k].num -= 1
+                pp = bts[k].pp
+                wp = bts[k].wp + bts[k].num
+                if bts[k].num >= 0 {
+                    break
+                }
+                bts.truncate(k)
+            }
+            if bts.len() == 0 {
+                break
+            }
+        }
+        if ok && ok2 && (!all || n <= pp) {
+            return true
+        }
+        while ok && ok2 && n > pp && is_meta(r, pp + 1) {
+            pp += 2
+        }
+        if ok && ok2 && n <= pp {
+            return true
+        }
+    }
+    false
+}
+
+/// Number of syllables, for the Hungarian compound rules.
+fn AffixMgr.get_syllable(a: AffixMgr, word: [u8]) -> i32 {
+    if a.cpdmaxsyllable == 0 {
+        return 0
+    }
+    let n: i32 = 0
+    if !a.utf8 {
+        for c in word {
+            // the list is sorted by signed bytes
+            for x in a.cpdvowels {
+                if x == c {
+                    n += 1
+                    break
+                }
+            }
+        }
+    } else if a.cpdvowels16.len() > 0 {
+        let u: Vec<u16> = []
+        u8_u16(mut u, word)
+        for c in u {
+            if sorted_has(a.cpdvowels16, c) {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+/// First and last split position for the shortest allowed part.
+fn AffixMgr.cminmax(a: AffixMgr, w: [u8], len: u64) -> (u64, u64) {
+    if !a.utf8 {
+        let m = a.cpdmin.to_i64().to_u64()
+        return (m, len.wrapping_sub(m).wrapping_add(1))
+    }
+    let lo: u64 = 0
+    let i: i32 = 0
+    while i < a.cpdmin && lo < len {
+        lo += 1
+        while lo < len && is_cont(at0(w, lo)) {
+            lo += 1
+        }
+        i += 1
+    }
+    let hi = len
+    i = 0
+    while i < a.cpdmin - 1 && hi > 0 {
+        hi -= 1
+        while hi > 0 && is_cont(at0(w, hi)) {
+            hi -= 1
+        }
+        i += 1
+    }
+    (lo, hi)
+}
+
+@inline
+fn AffixMgr.need(a: AffixMgr, h: u32, flag: u16) -> bool {
+    flag != 0 && a.hf(h, flag)
+}
+
+/// Finds a first or middle part built with affixes. `checked` is set when it has a compound flag.
+fn AffixMgr.first_affixed(
+    a: AffixMgr, mut st: St, w: [u8], wordnum: i32, hu: bool, drop_sfx: bool, mut checked: bool,
+) -> u32 {
+    let n = w.len()
+    let place = if hu { IN_CPD_OTHER } else { IN_CPD_BEGIN }
+    let rv = NONE
+    if a.compoundflag != 0 {
+        rv = a.prefix_check(mut st, w, 0, n, place, a.compoundflag, 0)
+        if rv == NONE {
+            rv = a.suffix_check(mut st, w, 0, n, 0, NONE, 0, a.compoundflag, place, 0)
+            if rv == NONE && a.compoundmoresuffixes {
+                rv = a.suffix_check_twosfx(mut st, w, 0, n, 0, NONE, a.compoundflag)
+            }
+            if rv != NONE && !hu
+                && ((a.compoundforbidflag != 0 && a.sfx_cont_has(st.sfx, a.compoundforbidflag))
+                    || (a.compoundend != 0 && a.sfx_cont_has(st.sfx, a.compoundend)))
+            {
+                rv = NONE
+                if drop_sfx {
+                    st.sfx = NONE
+                }
+            }
+        }
+    }
+    let other = if wordnum == 0 {
+        a.compoundbegin
+    } else if wordnum > 0 {
+        a.compoundmiddle
+    } else {
+        0u16
+    }
+    if rv == NONE && other != 0 {
+        rv = a.suffix_check(mut st, w, 0, n, 0, NONE, 0, other, place, 0)
+        if rv == NONE && a.compoundmoresuffixes {
+            rv = a.suffix_check_twosfx(mut st, w, 0, n, 0, NONE, other)
+        }
+        if rv == NONE {
+            rv = a.prefix_check(mut st, w, 0, n, place, other, 0)
+        }
+    }
+    if rv != NONE {
+        checked = true
+    }
+    rv
+}
+
+/// Whether root `h` must be passed over as a first or middle part.
+fn AffixMgr.first_unfit(
+    a: AffixMgr, mut st: St, h: u32, wordnum: i32, wnum: u64, only: bool, mut words: bool,
+) -> bool {
+    if a.need(h, a.needaffix) {
+        return true
+    }
+    if !only
+        && ((!words && a.need(h, a.compoundflag)) || (wordnum == 0 && a.need(h, a.compoundbegin))
+            || (wordnum != 0 && !words && a.need(h, a.compoundmiddle)))
+    {
+        return false
+    }
+    if a.defcpdtable.len() == 0 || !only || (!words && wordnum != 0) {
+        return true
+    }
+    !a.defcpd_check(mut st, mut words, wnum, h, true, false)
+}
+
+/// Whether root `h` must be passed over as a last part.
+fn AffixMgr.last_unfit(a: AffixMgr, mut st: St, h: u32, wnum: u64, mut words: bool) -> bool {
+    if a.need(h, a.needaffix) {
+        return true
+    }
+    if !words {
+        return !(a.need(h, a.compoundflag) || a.need(h, a.compoundend))
+    }
+    a.defcpdtable.len() == 0 || !a.defcpd_check(mut st, mut words, wnum + 1, h, false, true)
+}
+
+fn AffixMgr.banned(a: AffixMgr, h: u32, is_sug: bool) -> bool {
+    a.hf(h, a.forbiddenword) || a.hf(h, ONLYUPCASEFLAG) || (is_sug && a.need(h, a.nosuggest))
+}
+
+fn AffixMgr.few_words(a: AffixMgr, wordnum: i32) -> bool {
+    a.cpdwordmax == -1 || wordnum + 1 < a.cpdwordmax
+}
+
+fn AffixMgr.triple_letters(a: AffixMgr, word: [u8], i: u64) -> bool {
+    at0(word, i - 1) == at0(word, i)
+        && ((i > 1 && at0(word, i - 1) == at0(word, i - 2)) || at0(word, i - 1) == at0(word, i + 1))
+}
+
+/// Hungarian syllable and word counts after a last part with affixes.
+fn AffixMgr.count_hu(a: AffixMgr, st: St, tail: [u8], rv: u32, mut wordnum: i32, mut numsyl: i32) {
+    numsyl += a.get_syllable(tail)
+    if st.sfxappnd != NONE {
+        let e = a.sfx.ents[st.sfxappnd.to_u64()]
+        numsyl -= a.get_syllable(a.str(e.appnd, e.applen))
+    }
+    if st.sfxextra {
+        numsyl -= 1
+    }
+    if a.long_prefix(st.pfx) {
+        wordnum += 1
+    }
+    if a.cpdsyllablenum.len() > 0 {
+        if st.sfxflag == 99u16 {
+            numsyl += 2
+        } else if st.sfxflag == 74u16 || (st.sfxflag == 73u16 && rv != NONE && a.hf(rv, 74u16)) {
+            numsyl += 1
+        }
+    }
+}
+
+/// Whether the prefix has more than one syllable, which makes it a word of its own in Hungarian.
+fn AffixMgr.long_prefix(a: AffixMgr, p: u32) -> bool {
+    if p == NONE {
+        return false
+    }
+    let e = a.pfx.ents[p.to_u64()]
+    a.get_syllable(a.str(e.appnd, e.applen)) > 1
+}
+
+/// The Hungarian moving rule lets a first part stand with these hard-wired codes.
+fn AffixMgr.hu_root(a: AffixMgr, h: u32) -> bool {
+    a.hf(h, 70u16) || a.hf(h, 71u16) || a.hf(h, 72u16)
+}
+
+fn AffixMgr.trace_part(a: AffixMgr, mut st: St, name: str, w: [u8], h: u32) {
+    if h == NONE {
+        st.emit([v("$name \""), cstr(w).to_vec(), v("\" -> miss")])
+    } else {
+        st.emit([
+            v("$name \""), cstr(w).to_vec(), v("\" -> entry \""), a.store.word(h).to_vec(), v("\" flags="),
+            a.trace_flags(a.store.astr(h)),
+        ])
+    }
+}
+
+/// Whether `word` is a compound; gives its first root.
+pub fn AffixMgr.compound_check(a: AffixMgr, mut st: St, word: [u8], c: Cpd) -> u32 {
+    // protects the reads of rwords[wnum + 1] and the recursion
+    if c.wnum + 1 >= MAXCPDWORDS {
+        return NONE
+    }
+    let depth = st.tr.depth
+    st.start_clock(c.wnum)
+    let buf = word.to_vec()
+    let r = a.compound_search(mut st, word, c, depth, mut buf)
+    st.tr.depth = depth
+    r
+}
+
+fn AffixMgr.compound_search(
+    a: AffixMgr, mut st: St, word: [u8], c: Cpd, depth: i32, mut buf: Vec<u8>,
+) -> u32 {
+    let wordnum = c.wordnum
+    let numsyl = c.numsyl
+    let wnum = c.wnum
+    let info = c.info
+    let is_sug = c.is_sug
+    let len = word.len()
+    let size = len
+    let t = st.traced()
+    let hasdef = a.defcpdtable.len() > 0
+    let npat = a.checkcpdtable.len()
+    let (cmin, cmax) = a.cminmax(word, len)
+    let cmaxtriple = cmax
+    if a.simplifiedtriple {
+        cmaxtriple = if a.utf8 { utf8_next(word, cmax) } else { cmax.wrapping_add(1) }
+    }
+    // without these flags no affixed form can be a first part
+    let roots_only = npat == 0 && a.compoundflag == 0 && a.compoundbegin == 0 && a.compoundmiddle == 0
+        && a.langnum != LANG_HU && !c.hu
+    let striple = false
+    let checkedstriple = false
+    let soldi: u64 = 0
+    let oldcmin: u64 = 0
+    let oldcmax: u64 = 0
+    let oldlen: u64 = 0
+    let scpd: u64 = 0
+    let i = cmin
+    // hash of the first `hashed` bytes; they never change without patterns
+    let hv: u64 = 0
+    let hashed: u64 = 0
+    while i < cmaxtriple {
+        if a.utf8 {
+            while is_cont(at0(buf, i)) {
+                i += 1
+            }
+            if i >= cmaxtriple {
+                return NONE
+            }
+        }
+        if i >= cmax && !(i > 2 && at0(word, i - 1) == at0(word, i - 2)) {
+            break
+        }
+        let words = c.words
+        let only: i32 = if words { 1 } else { 0 }
+        let oldwordnum = wordnum
+        let oldnumsyl = numsyl
+        let again = false
+        while true {
+            // COMPOUNDRULE loop
+            if again {
+                if !hasdef || oldwordnum != 0 || only >= 1 {
+                    break
+                }
+                only += 1
+            }
+            again = true
+            oldnumsyl = numsyl
+            oldwordnum = wordnum
+            let checked = false
+            let pass2 = false
+            while true {
+                // simplified CHECKCOMPOUNDPATTERN loop
+                if pass2 && (only != 0 || !a.simplifiedcpd || scpd > npat) {
+                    break
+                }
+                pass2 = true
+                st.tr.depth = depth
+                if st.over_time() {
+                    if t && !st.cpd_over {
+                        st.emit([v("test timelimit -> fail, the compound search stops here and gives up")])
+                    }
+                    st.cpd_over = true
+                    return NONE
+                }
+                if scpd > 0 {
+                    while scpd <= npat {
+                        let p3 = a.checkcpdtable[scpd - 1].pattern3
+                        if p3.len() > 0 && i <= size && starts(word[i..size], p3) {
+                            break
+                        }
+                        scpd += 1
+                    }
+                    if scpd > npat {
+                        break
+                    }
+                    let pe = a.checkcpdtable[scpd - 1]
+                    buf.truncate(i)
+                    buf.push_bytes(pe.pattern)
+                    soldi = i
+                    i += pe.pattern.len()
+                    buf.push_bytes(pe.pattern2)
+                    buf.push_bytes(word[soldi + pe.pattern3.len()..size])
+                    oldlen = len
+                    len = len + pe.pattern.len() + pe.pattern2.len() - pe.pattern3.len()
+                    oldcmin = cmin
+                    oldcmax = cmax
+                    cmin = a.cminmax(buf, len).0
+                    cmax = len.wrapping_sub(a.cpdmin.to_i64().to_u64()).wrapping_add(1)
+                }
+                if i >= buf.len() {
+                    return NONE
+                }
+                if t {
+                    let extra = if scpd != 0 { " cpdpattern=$scpd" } else { "" }
+                    st.emit([
+                        v("split at=$i left=\""), buf[0..i].to_vec(), v("\" right=\""), buf[i..buf.len()].to_vec(),
+                        v("\"$extra"),
+                    ])
+                    st.tr.depth = depth + 1
+                }
+                st.sfx = NONE
+                st.pfx = NONE
+
+                // FIRST WORD
+                let rv = NONE
+                if npat == 0 {
+                    if i < hashed {
+                        hv = 0
+                        hashed = 0
+                    }
+                    hv = hash_more(hv, buf, hashed, i)
+                    hashed = i
+                    rv = a.lookup_hashed(buf[0..i], hv)
+                } else {
+                    rv = a.lookup(buf[0..i])
+                }
+                if t {
+                    a.trace_part(mut st, "first", buf[0..i], rv)
+                }
+                if rv != NONE && !c.hu && a.need(rv, a.compoundforbidflag) {
+                    let would_continue = only == 0 && a.simplifiedcpd
+                    if would_continue {
+                        if scpd == 0 {
+                            break
+                        }
+                        i = soldi
+                        len = oldlen
+                        cmin = oldcmin
+                        cmax = oldcmax
+                        scpd += 1
+                    }
+                    continue
+                }
+                let cond: u16 = if scpd != 0 { a.checkcpdtable[scpd - 1].cond } else { 0 }
+                let cond2: u16 = if scpd != 0 { a.checkcpdtable[scpd - 1].cond2 } else { 0 }
+                // search homonym with compound flag
+                while rv != NONE && !c.hu
+                    && (a.first_unfit(mut st, rv, wordnum, wnum, only != 0, mut words)
+                        || (cond != 0 && !a.hf(rv, cond)))
+                {
+                    rv = a.store.homonym(rv)
+                }
+                if rv == NONE {
+                    if only != 0 || roots_only {
+                        break
+                    }
+                    rv = a.first_affixed(mut st, buf[0..i], wordnum, c.hu, true, mut checked)
+                } else if a.banned(rv, is_sug) || a.hf(rv, a.needaffix) {
+                    break
+                }
+                // compound flags of the affixes themselves
+                if rv != NONE && !c.hu {
+                    if a.affixes_have(st, a.compoundforbidflag)
+                        || (!checked && a.compoundend != 0 && a.affixes_have(st, a.compoundend))
+                        || (!checked && wordnum == 0 && a.compoundmiddle != 0 && a.affixes_have(st, a.compoundmiddle))
+                    {
+                        rv = NONE
+                    }
+                }
+                if rv != NONE && a.banned(rv, is_sug) {
+                    return NONE
+                }
+                if rv != NONE && a.need(rv, a.compoundroot) {
+                    wordnum += 1
+                }
+
+                // first word is acceptable in compound words?
+                let good = false
+                if rv != NONE {
+                    good = (checked || (words && st.rwords[wnum] != NONE) || a.need(rv, a.compoundflag)
+                        || (oldwordnum == 0 && a.need(rv, a.compoundbegin))
+                        || (oldwordnum > 0 && a.need(rv, a.compoundmiddle))
+                        || (a.langnum == LANG_HU && c.hu && a.hu_root(rv)))
+                        && (cond == 0 || a.join_has(rv, cond, (st.pfx, st.sfx)))
+                        && !(scpd == 0 && !words && i < size
+                            && ((a.checkcompoundtriple && a.triple_letters(word, i))
+                                || (a.checkcompoundcase && a.cpdcase_check(word, i))))
+                } else if a.langnum == LANG_HU && c.hu {
+                    let f = (NONE, NONE)
+                    rv = a.affix_check(mut st, buf[0..i], 0, i, 0, IN_CPD_NOT, 0, mut f)
+                    good = rv != NONE
+                        && (a.sfx_cont_has(st.sfx, 120u16) || a.sfx_cont_has(st.sfx, 37u16))
+                }
+                if good {
+                    if a.langnum == LANG_HU {
+                        numsyl += a.get_syllable(buf[0..i])
+                        if a.long_prefix(st.pfx) {
+                            wordnum += 1
+                        }
+                    }
+
+                    // NEXT WORD(S)
+                    let first = rv
+                    let af1 = (st.pfx, st.sfx)
+                    let round2 = false
+                    while true {
+                        // striple loop
+                        if round2 && (!striple || checkedstriple) {
+                            break
+                        }
+                        round2 = true
+                        if a.simplifiedtriple {
+                            if striple {
+                                checkedstriple = true
+                                // check "fahrt" instead of "ahrt" in "Schiffahrt"
+                                i -= 1
+                            } else if i > 2 && i <= size && word[i - 1] == word[i - 2] {
+                                striple = true
+                                if i >= cmax {
+                                    checkedstriple = true
+                                    i -= 1
+                                }
+                            }
+                        }
+                        rv = a.lookup(buf[i..buf.len()])
+                        if t {
+                            a.trace_part(mut st, "second", buf[i..buf.len()], rv)
+                        }
+                        while rv != NONE
+                            && (a.last_unfit(mut st, rv, wnum, mut words) || (cond2 != 0 && !a.hf(rv, cond2)))
+                        {
+                            rv = a.store.homonym(rv)
+                        }
+                        if rv != NONE && a.need(rv, a.forceucase) && (info & SPELL_ORIGCAP) == 0 {
+                            rv = NONE
+                        }
+                        if rv != NONE && words && st.rwords[wnum + 1] != NONE {
+                            return first
+                        }
+                        let oldnumsyl2 = numsyl
+                        let oldwordnum2 = wordnum
+                        if rv != NONE && a.langnum == LANG_HU && a.hf(rv, 73u16) && !a.hf(rv, 74u16) {
+                            numsyl -= 1
+                        }
+                        if rv != NONE && a.need(rv, a.compoundroot) {
+                            wordnum += 1
+                        }
+                        if rv != NONE && a.banned(rv, is_sug) {
+                            return NONE
+                        }
+                        // second word is acceptable, as a root?
+                        // Hungarian: at most 2 words, or few enough syllables
+                        if rv != NONE && (a.need(rv, a.compoundflag) || a.need(rv, a.compoundend))
+                            && (a.few_words(wordnum)
+                                || (a.cpdmaxsyllable != 0
+                                    && numsyl + a.get_syllable(a.store.word(rv)) <= a.cpdmaxsyllable))
+                            && (npat == 0 || scpd != 0
+                                || (i < size
+                                    && !a.cpdpat_check(mut st, word, i, first, rv, af1, (NONE, NONE), t)))
+                            && (!a.checkcompounddup || rv != first) && (cond2 == 0 || a.hf(rv, cond2))
+                        {
+                            if a.typical_fault(mut st, word, len) {
+                                return NONE
+                            }
+                            return first
+                        }
+                        numsyl = oldnumsyl2
+                        wordnum = oldwordnum2
+
+                        // perhaps second word has prefix or/and suffix
+                        st.sfx = NONE
+                        st.sfxflag = 0
+                        let af2 = (NONE, NONE)
+                        rv = NONE
+                        if a.compoundflag != 0 && only == 0 && i < size {
+                            rv = a.affix_check(mut st, word, i, size - i, a.compoundflag, IN_CPD_END, 0, mut af2)
+                        }
+                        if rv == NONE && a.compoundend != 0 && only == 0 {
+                            st.sfx = NONE
+                            st.pfx = NONE
+                            if i < size {
+                                rv = a.affix_check(mut st, word, i, size - i, a.compoundend, IN_CPD_END, 0, mut af2)
+                            }
+                        }
+                        if rv == NONE && hasdef && words {
+                            if i < size {
+                                let f = (NONE, NONE)
+                                rv = a.affix_check(mut st, word, i, size - i, 0, IN_CPD_END, 0, mut f)
+                            }
+                            if rv != NONE && a.defcpd_check(mut st, mut words, wnum + 1, rv, false, true) {
+                                return first
+                            }
+                            rv = NONE
+                        }
+                        // CHECKCOMPOUNDPATTERN: allowed forms, then forbidden compounds
+                        if rv != NONE && cond2 != 0 && !a.join_has(rv, cond2, af2) {
+                            rv = NONE
+                        }
+                        if rv != NONE && npat > 0 && scpd == 0
+                            && a.cpdpat_check(mut st, word, i, first, rv, af1, af2, t)
+                        {
+                            rv = NONE
+                        }
+                        if rv != NONE && a.affixes_have(st, a.compoundforbidflag) {
+                            rv = NONE
+                        }
+                        if rv != NONE && a.need(rv, a.forceucase) && (info & SPELL_ORIGCAP) == 0 {
+                            rv = NONE
+                        }
+                        if rv != NONE && a.banned(rv, is_sug) {
+                            return NONE
+                        }
+                        if a.langnum == LANG_HU {
+                            let tail = if i < size { word[i..size] } else { word[0..0] }
+                            a.count_hu(st, tail, rv, mut wordnum, mut numsyl)
+                        }
+                        if rv != NONE && a.need(rv, a.compoundroot) {
+                            wordnum += 1
+                        }
+                        // second word is acceptable, as a word with prefix or/and suffix?
+                        if rv != NONE
+                            && (a.few_words(wordnum) || (a.cpdmaxsyllable != 0 && numsyl <= a.cpdmaxsyllable))
+                            && (!a.checkcompounddup || rv != first)
+                        {
+                            if a.typical_fault(mut st, word, len) {
+                                return NONE
+                            }
+                            return first
+                        }
+                        numsyl = oldnumsyl2
+                        wordnum = oldwordnum2
+
+                        // perhaps second word is a compound word
+                        rv = NONE
+                        if (info & SPELL_COMPOUND_2) == 0 && wordnum + 2 < MAXCPDWORDS.to_i32()
+                            && wnum + 1 < MAXCPDWORDS
+                        {
+                            let rest = Cpd {
+                                wordnum: wordnum + 1, numsyl: numsyl, wnum: wnum + 1, words: words, hu: false,
+                                is_sug: is_sug, info: info,
+                            }
+                            rv = a.compound_check(mut st, buf[i..buf.len()], rest)
+                            if rv != NONE && npat > 0 && i < size
+                                && (scpd == 0)
+                                    == a.cpdpat_check(mut st, word, i, first, rv, af1, (NONE, NONE), t)
+                            {
+                                rv = NONE
+                            }
+                        }
+                        if rv != NONE {
+                            // forbid a compound that is a dictionary word pair or a typical fault
+                            if a.cpdwordpair_check(mut st, clip(word, len)) {
+                                return NONE
+                            }
+                            if a.checkcompoundrep || a.forbiddenword != 0 {
+                                if a.checkcompoundrep && a.cpdrep_check(mut st, clip(word, len)) {
+                                    return NONE
+                                }
+                                // check first part
+                                let w2 = a.store.word(rv)
+                                if i < size && starts(word[i..size], w2) {
+                                    let head = i + w2.len()
+                                    if (a.checkcompoundrep && a.cpdrep_check(mut st, clip(buf, head)))
+                                        || a.cpdwordpair_check(mut st, clip(buf, head))
+                                    {
+                                        continue
+                                    }
+                                    if a.forbiddenword != 0 {
+                                        let h2 = a.lookup(word)
+                                        if h2 == NONE && len <= size {
+                                            let f = (NONE, NONE)
+                                            h2 = a.affix_check(mut st, word, 0, len, 0, IN_CPD_NOT, 0, mut f)
+                                        }
+                                        if h2 != NONE && a.hf(h2, a.forbiddenword)
+                                            && starts(a.store.word(h2), clip(buf, head))
+                                        {
+                                            return NONE
+                                        }
+                                    }
+                                }
+                            }
+                            return first
+                        }
+                    }
+                    if checkedstriple {
+                        i += 1
+                        checkedstriple = false
+                        striple = false
+                    }
+                }
+                if soldi != 0 {
+                    i = soldi
+                    len = oldlen
+                    cmin = oldcmin
+                    cmax = oldcmax
+                }
+                scpd += 1
+            }
+            scpd = 0
+            wordnum = oldwordnum
+            numsyl = oldnumsyl
+            if soldi != 0 {
+                i = soldi
+                assign(mut buf, word)
+                soldi = 0
+                len = oldlen
+                cmin = oldcmin
+                cmax = oldcmax
+            }
+        }
+        i += 1
+    }
+    NONE
+}
+
+fn clip(w: [u8], n: u64) -> [u8] {
+    if n < w.len() { w[0..n] } else { w }
+}
+
+/// Whether the compound is better read as a known word with a typical fault, or as a word pair.
+fn AffixMgr.typical_fault(a: AffixMgr, mut st: St, word: [u8], len: u64) -> bool {
+    let w = clip(word, len)
+    (a.checkcompoundrep && a.cpdrep_check(mut st, w)) || a.cpdwordpair_check(mut st, w)
+}
+
+fn AffixMgr.has_stem(a: AffixMgr, h: u32) -> bool {
+    a.store.has_data(h) && has(a.store.data(h), b"st:")
+}
+
+fn push_field(mut r: Vec<u8>, tag: [u8], w: [u8]) {
+    r.push(' ')
+    r.push_bytes(tag)
+    r.push_bytes(w)
+}
+
+/// Appends the analyses of a compound word to `result`; `part` describes the parts before `word`.
+pub fn AffixMgr.compound_check_morph(
+    a: AffixMgr, mut st: St, word: [u8], c: Cpd, mut result: Vec<u8>, part: [u8],
+) {
+    let wordnum = c.wordnum
+    let numsyl = c.numsyl
+    let wnum = c.wnum
+    let ok = false
+    if wnum + 1 >= MAXCPDWORDS {
+        return
+    }
+    st.start_clock(wnum)
+    let size = word.len()
+    let hasdef = a.defcpdtable.len() > 0
+    let (cmin, cmax) = a.cminmax(word, size)
+    let i = cmin
+    while i < cmax {
+        if a.utf8 {
+            while is_cont(at0(word, i)) {
+                i += 1
+            }
+            if i >= cmax {
+                return
+            }
+        }
+        let words = c.words
+        let only: i32 = if words { 1 } else { 0 }
+        let oldwordnum = wordnum
+        let again = false
+        while true {
+            // COMPOUNDRULE loop
+            if again {
+                if !hasdef || oldwordnum != 0 || only >= 1 {
+                    break
+                }
+                only += 1
+            }
+            again = true
+            if st.over_time() {
+                st.cpd_over = true
+                return
+            }
+            if result.len() > MAXMORPHRESULT {
+                return
+            }
+            let oldnumsyl = numsyl
+            oldwordnum = wordnum
+            let checked = false
+            if i >= size {
+                return
+            }
+            let w1 = word[0..i]
+            let w2 = word[i..size]
+            st.sfx = NONE
+
+            // FIRST WORD
+            let pres = part.to_vec()
+            let rv = a.lookup(w1)
+            if rv != NONE && !c.hu && a.need(rv, a.compoundforbidflag) {
+                continue
+            }
+            while rv != NONE && !c.hu && a.first_unfit(mut st, rv, wordnum, wnum, only != 0, mut words) {
+                rv = a.store.homonym(rv)
+            }
+            if rv != NONE {
+                push_field(mut pres, b"pa:", w1)
+                if !a.has_stem(rv) {
+                    push_field(mut pres, b"st:", w1)
+                }
+                if a.store.has_data(rv) {
+                    push_field(mut pres, b"", a.store.data(rv))
+                }
+                if a.banned(rv, false) || a.hf(rv, a.needaffix) {
+                    continue
+                }
+            } else {
+                rv = a.first_affixed(mut st, w1, wordnum, c.hu, false, mut checked)
+                if checked {
+                    let p: Vec<u8> = []
+                    if a.compoundflag != 0 {
+                        p = a.affix_check_morph(mut st, w1, 0, i, a.compoundflag, IN_CPD_NOT)
+                    }
+                    if p.len() == 0 {
+                        if wordnum == 0 && a.compoundbegin != 0 {
+                            p = a.affix_check_morph(mut st, w1, 0, i, a.compoundbegin, IN_CPD_NOT)
+                        } else if wordnum > 0 && a.compoundmiddle != 0 {
+                            p = a.affix_check_morph(mut st, w1, 0, i, a.compoundmiddle, IN_CPD_NOT)
+                        }
+                    }
+                    push_field(mut pres, b"pa:", w1)
+                    if p.len() > 0 {
+                        line_uniq_app(mut p, '\n')
+                        if p.len() > 0 && p[0] != ' ' {
+                            pres.push(' ')
+                        }
+                        pres.push_bytes(p)
+                    }
+                }
+            }
+            if rv != NONE && !c.hu {
+                if a.affixes_have(st, a.compoundforbidflag)
+                    || (!checked && a.compoundend != 0 && a.affixes_have(st, a.compoundend))
+                {
+                    continue
+                }
+                if !checked && wordnum == 0 && a.compoundmiddle != 0 && a.affixes_have(st, a.compoundmiddle) {
+                    rv = NONE
+                }
+            }
+            if rv != NONE && a.banned(rv, false) {
+                continue
+            }
+            if rv != NONE && a.need(rv, a.compoundroot) {
+                wordnum += 1
+            }
+
+            // first word is acceptable in compound words?
+            let good = false
+            if rv != NONE {
+                good = (checked || (words && st.rwords[wnum] != NONE) || a.need(rv, a.compoundflag)
+                    || (oldwordnum == 0 && a.need(rv, a.compoundbegin))
+                    || (oldwordnum > 0 && a.need(rv, a.compoundmiddle))
+                    || (a.langnum == LANG_HU && c.hu && a.hu_root(rv)))
+                    && !(!words
+                        && ((a.checkcompoundtriple && a.triple_letters(word, i))
+                            || (a.checkcpdtable.len() > 0
+                                && a.cpdpat_check(mut st, word, i, rv, NONE, (NONE, NONE), (NONE, NONE), false))
+                            || (a.checkcompoundcase && a.cpdcase_check(word, i))))
+            } else if a.langnum == LANG_HU && c.hu {
+                let f = (NONE, NONE)
+                rv = a.affix_check(mut st, w1, 0, i, 0, IN_CPD_NOT, 0, mut f)
+                good = rv != NONE && (a.sfx_cont_has(st.sfx, 120u16) || a.sfx_cont_has(st.sfx, 37u16))
+            }
+            if good {
+                if a.langnum == LANG_HU {
+                    numsyl += a.get_syllable(w1)
+                    if a.long_prefix(st.pfx) {
+                        wordnum += 1
+                    }
+                }
+
+                // NEXT WORD(S)
+                let first = rv
+                rv = a.lookup(w2)
+                while rv != NONE && a.last_unfit(mut st, rv, wnum, mut words) {
+                    rv = a.store.homonym(rv)
+                }
+                if rv != NONE && words && st.rwords[wnum + 1] != NONE {
+                    result.push_bytes(pres)
+                    push_field(mut result, b"pa:", w2)
+                    if a.complexprefixes {
+                        result.push_bytes(a.store.data(rv))
+                    }
+                    if !a.has_stem(rv) {
+                        push_field(mut result, b"st:", a.store.word(rv))
+                    }
+                    if !a.complexprefixes && a.store.has_data(rv) {
+                        push_field(mut result, b"", a.store.data(rv))
+                    }
+                    result.push('\n')
+                    return
+                }
+                let oldnumsyl2 = numsyl
+                let oldwordnum2 = wordnum
+                if rv != NONE && a.langnum == LANG_HU && a.hf(rv, 73u16) && !a.hf(rv, 74u16) {
+                    numsyl -= 1
+                }
+                if rv != NONE && a.need(rv, a.compoundroot) {
+                    wordnum += 1
+                }
+                if rv != NONE && a.banned(rv, false) {
+                    wordnum = oldwordnum
+                    numsyl = oldnumsyl
+                    continue
+                }
+                // second word is acceptable, as a root?
+                if rv != NONE && (a.need(rv, a.compoundflag) || a.need(rv, a.compoundend))
+                    && (a.few_words(wordnum)
+                        || (a.cpdmaxsyllable != 0
+                            && numsyl + a.get_syllable(a.store.word(rv)) <= a.cpdmaxsyllable))
+                    && (!a.checkcompounddup || rv != first)
+                {
+                    result.push_bytes(pres)
+                    push_field(mut result, b"pa:", w2)
+                    if a.store.has_data(rv) {
+                        if a.complexprefixes {
+                            result.push_bytes(a.store.data(rv))
+                        }
+                        if !a.has_stem(rv) {
+                            push_field(mut result, b"st:", a.store.word(rv))
+                        }
+                        if !a.complexprefixes {
+                            push_field(mut result, b"", a.store.data(rv))
+                        }
+                    }
+                    result.push('\n')
+                    ok = true
+                }
+                numsyl = oldnumsyl2
+                wordnum = oldwordnum2
+
+                // perhaps second word has prefix or/and suffix
+                st.sfx = NONE
+                st.sfxflag = 0
+                rv = NONE
+                let f = (NONE, NONE)
+                let n2 = size - i
+                if a.compoundflag != 0 && only == 0 {
+                    rv = a.affix_check(mut st, word, i, n2, a.compoundflag, IN_CPD_NOT, 0, mut f)
+                }
+                if rv == NONE && a.compoundend != 0 && only == 0 {
+                    st.sfx = NONE
+                    st.pfx = NONE
+                    rv = a.affix_check(mut st, word, i, n2, a.compoundend, IN_CPD_END, 0, mut f)
+                }
+                if rv == NONE && hasdef && words {
+                    rv = a.affix_check(mut st, word, i, n2, 0, IN_CPD_END, 0, mut f)
+                    if rv != NONE && a.defcpd_check(mut st, mut words, wnum + 1, rv, false, true) {
+                        let m = a.last_morph(mut st, word, i, IN_CPD_NOT)
+                        result.push_bytes(pres)
+                        if m.len() > 0 {
+                            push_field(mut result, b"pa:", w2)
+                            line_uniq_app(mut m, '\n')
+                            result.push_bytes(m)
+                        }
+                        result.push('\n')
+                        ok = true
+                    }
+                }
+                if rv != NONE && a.affixes_have(st, a.compoundforbidflag) {
+                    rv = NONE
+                }
+                if rv != NONE && a.banned(rv, false) && !a.hf(rv, a.needaffix) {
+                    wordnum = oldwordnum
+                    numsyl = oldnumsyl
+                    continue
+                }
+                if a.langnum == LANG_HU {
+                    a.count_hu(st, w2, rv, mut wordnum, mut numsyl)
+                }
+                if rv != NONE && a.need(rv, a.compoundroot) {
+                    wordnum += 1
+                }
+                // second word is acceptable, as a word with prefix or/and suffix?
+                if rv != NONE
+                    && (a.few_words(wordnum) || (a.cpdmaxsyllable != 0 && numsyl <= a.cpdmaxsyllable))
+                    && (!a.checkcompounddup || rv != first)
+                {
+                    let m = a.last_morph(mut st, word, i, IN_CPD_END)
+                    result.push_bytes(pres)
+                    if m.len() > 0 {
+                        push_field(mut result, b"pa:", w2)
+                        line_uniq_app(mut m, '\n')
+                        result.push(' ')
+                        result.push_bytes(m)
+                    }
+                    result.push('\n')
+                    ok = true
+                }
+                numsyl = oldnumsyl2
+                wordnum = oldwordnum2
+
+                // perhaps second word is a compound word
+                if wordnum + 2 < MAXCPDWORDS.to_i32() && !ok {
+                    let rest = Cpd { wordnum: wordnum + 1, numsyl: numsyl, wnum: wnum + 1, words: words }
+                    a.compound_check_morph(mut st, w2, rest, mut result, pres)
+                }
+            }
+            wordnum = oldwordnum
+            numsyl = oldnumsyl
+        }
+        i += 1
+    }
+}
+
+/// Analyses of the last part from `i` on, by COMPOUNDFLAG and then by COMPOUNDEND.
+fn AffixMgr.last_morph(a: AffixMgr, mut st: St, word: [u8], i: u64, place: u8) -> Vec<u8> {
+    let m: Vec<u8> = []
+    if a.compoundflag != 0 {
+        m = a.affix_check_morph(mut st, word, i, word.len() - i, a.compoundflag, place)
+    }
+    if m.len() == 0 && a.compoundend != 0 {
+        m = a.affix_check_morph(mut st, word, i, word.len() - i, a.compoundend, place)
+    }
+    m
+}

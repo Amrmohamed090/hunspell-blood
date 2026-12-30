@@ -1,0 +1,270 @@
+// Port of Hunspell 1.7.6 src/tools/munch.cxx: finds a small set of roots and flags that makes a word list.
+namespace hunspell.tools.munch
+
+const MAX_ROOTS: u64 = 20
+const MAX_WORDS: u64 = 5000
+const NONE: u32 = 4294967295
+
+struct Entry {
+    word: Vec<u8>
+    aff: Vec<u8> = []
+    next: u32 = 4294967295
+    keep: bool = false
+}
+
+/// The word list, in chains by hash.
+struct Words {
+    ents: Vec<Entry> = []
+    first: Vec<u32> = []
+    last: Vec<u32> = []
+}
+
+/// A way to make a word: root entry, and prefix and suffix rule as (table, rule), or NONE.
+@derive(Copy)
+struct Root {
+    ent: u32
+    pfx: u32 = 4294967295
+    sfx: u32 = 4294967295
+}
+
+@overflow(wrap)
+fn hash(w: [u8], size: u64) -> u64 {
+    let hv: i64 = 0
+    let i: u64 = 0
+    while i < 4 && i < w.len() {
+        hv = (hv << 8) | w[i].to_i8().to_i64()
+        i += 1
+    }
+    while i < w.len() {
+        hv = (hv << 5) | ((hv >> 27) & 31)
+        hv = hv ^ w[i].to_i8().to_i64()
+        i += 1
+    }
+    hv.to_u64() % size
+}
+
+fn Words.add(mut t: Words, w: [u8]) {
+    let h = hash(w, t.first.len())
+    let at = t.ents.len().to_u32()
+    t.ents.push(Entry { word: w.to_vec() })
+    if t.first[h] == NONE {
+        t.first[h] = at
+    } else {
+        let l = t.last[h].to_u64()
+        t.ents[l].next = at
+    }
+    t.last[h] = at
+}
+
+fn Words.lookup(t: Words, w: [u8]) -> u32 {
+    let e = t.first[hash(w, t.first.len())]
+    while e != NONE {
+        if hunspell.eq(t.ents[e.to_u64()].word, w) {
+            return e
+        }
+        e = t.ents[e.to_u64()].next
+    }
+    NONE
+}
+
+/// Reads the word list: 0, or upstream's error number.
+fn Words.load(mut t: Words, a: hunspell.tools.Affixes, mut f: hunspell.cli.Lines) -> i32 {
+    let line: Vec<u8> = []
+    let max = hunspell.tools.MAX_LN_LEN - 1
+    if !f.fgets(max, mut line) {
+        return 2
+    }
+    a.chomp(mut line)
+    let n = hunspell.atoi(line)
+    if n <= 0 || n >= (2147483647 - 1 - 5) / 8 {
+        return 3
+    }
+    let size = n.to_u64() + 5
+    if size % 2 == 0 {
+        size += 1
+    }
+    t.first = Vec.filled(size, NONE)
+    t.last = Vec.filled(size, NONE)
+    while f.fgets(max, mut line) {
+        a.chomp(mut line)
+        t.add(line)
+    }
+    0
+}
+
+fn pfx_chk(t: Words, w: [u8], tab: hunspell.tools.Table, at: u32, mut roots: Vec<Root>) {
+    for r in tab.rules {
+        let al = r.appnd.len()
+        if w.len() <= al || !hunspell.starts(w, r.appnd) || w.len() - al + r.strip.len() < r.numconds {
+            continue
+        }
+        let x = r.strip.clone()
+        x.push_bytes(w[al..w.len()])
+        if r.fits_start(x) {
+            let e = t.lookup(x)
+            if e != NONE && roots.len() < MAX_ROOTS {
+                roots.push(Root { ent: e, pfx: at })
+            }
+        }
+    }
+}
+
+fn sfx_chk(t: Words, w: [u8], tab: hunspell.tools.Table, at: u32, pfx: u32, mut roots: Vec<Root>) {
+    if pfx != NONE && !tab.cross {
+        return
+    }
+    for r in tab.rules {
+        let al = r.appnd.len()
+        if w.len() <= al {
+            continue
+        }
+        let tl = w.len() - al
+        if !hunspell.eq(w[tl..w.len()], r.appnd) || tl + r.strip.len() < r.numconds {
+            continue
+        }
+        let x = w[0..tl].to_vec()
+        x.push_bytes(r.strip)
+        if r.fits_end(x) {
+            let e = t.lookup(x)
+            if e != NONE && roots.len() < MAX_ROOTS {
+                roots.push(Root { ent: e, pfx: pfx, sfx: at })
+            }
+        }
+    }
+}
+
+/// Finds the roots that `w` can be made from.
+fn aff_chk(t: Words, a: hunspell.tools.Affixes, w: [u8], mut roots: Vec<Root>) {
+    roots.clear()
+    if w.len() < 4 {
+        return
+    }
+    for i in 0..a.pfx.len() {
+        pfx_chk(t, w, a.pfx[i], i.to_u32(), mut roots)
+    }
+    for j in 0..roots.len() {
+        let p = roots[j].pfx
+        if a.pfx[p.to_u64()].cross {
+            let root = t.ents[roots[j].ent.to_u64()].word.clone()
+            for i in 0..a.sfx.len() {
+                sfx_chk(t, root, a.sfx[i], i.to_u32(), p, mut roots)
+            }
+        }
+    }
+    for i in 0..a.sfx.len() {
+        sfx_chk(t, w, a.sfx[i], i.to_u32(), NONE, mut roots)
+    }
+}
+
+fn Entry.add_flag(mut e: Entry, c: u8) {
+    // a string that starts with NUL stays empty for upstream
+    if c != 0 && hunspell.find_char(e.aff, c, 0) == hunspell.NPOS {
+        e.aff.push(c)
+    }
+}
+
+/// Marks the entry that `w`, entry `e`, is best made from: the shortest root whose forms are all in the list.
+fn Words.reduce(
+    mut t: Words, a: hunspell.tools.Affixes, e: u32, mut roots: Vec<Root>, mut list: Vec<hunspell.tools.DWord>
+) {
+    let word = t.ents[e.to_u64()].word.clone()
+    aff_chk(t, a, word, mut roots)
+    let rl: u64 = 1000
+    let best = NONE
+    for j in 0..roots.len() {
+        let r = roots[j]
+        let root = t.ents[r.ent.to_u64()].word.clone()
+        let flags: Vec<u8> = []
+        if r.pfx != NONE {
+            flags.push(a.pfx[r.pfx.to_u64()].achar)
+        }
+        if r.sfx != NONE {
+            flags.push(a.sfx[r.sfx.to_u64()].achar)
+        }
+        flags.push_bytes(t.ents[r.ent.to_u64()].aff)
+        list.clear()
+        list.push(hunspell.tools.DWord { word: root.clone() })
+        if flags.len() > 0 {
+            a.expand(root, flags, MAX_WORDS, mut list)
+        }
+        let all = true
+        for w in list {
+            if t.lookup(w.word) == NONE {
+                all = false
+                break
+            }
+        }
+        if all && root.len() < rl {
+            rl = root.len()
+            best = j.to_u32()
+        }
+    }
+    if best == NONE {
+        t.ents[e.to_u64()].keep = true
+        return
+    }
+    let r = roots[best.to_u64()]
+    let k = r.ent.to_u64()
+    t.ents[k].keep = true
+    if r.pfx != NONE {
+        t.ents[k].add_flag(a.pfx[r.pfx.to_u64()].achar)
+    }
+    if r.sfx != NONE {
+        t.ents[k].add_flag(a.sfx[r.sfx.to_u64()].achar)
+    }
+}
+
+fn run(mut out: hunspell.cli.Out) -> u8 needs { std.sys.Host } fails { hunspell.cli.Exit } {
+    let args = hunspell.cli.argv()
+    if args.len() < 2 {
+        hunspell.cli.err(b"correct syntax is:\nmunch word_list_file affix_file\n")
+        return 1
+    }
+    let a = hunspell.tools.load_affixes(args[1], false)?
+    let f = hunspell.tools.open_or_fail(args[0], "word list")?
+    let t = Words {}
+    if t.load(a, mut f) != 0 {
+        hunspell.cli.err(b"Error building hash tables\n")
+        return 1
+    }
+    let roots: Vec<Root> = []
+    let list: Vec<hunspell.tools.DWord> = []
+    let order: Vec<u32> = []
+    for h in 0..t.first.len() {
+        let e = t.first[h]
+        while e != NONE {
+            order.push(e)
+            t.reduce(a, e, mut roots, mut list)
+            e = t.ents[e.to_u64()].next
+        }
+    }
+    let kept: u64 = 0
+    for e in t.ents {
+        if e.keep {
+            kept += 1
+        }
+    }
+    out.put(hunspell.cli.num(kept))
+    out.put(b"\n")
+    for i in order {
+        let e = i.to_u64()
+        if t.ents[e].keep {
+            out.put(t.ents[e].word)
+            if t.ents[e].aff.len() > 0 {
+                out.put(b"/")
+                out.put(t.ents[e].aff)
+            }
+            out.put(b"\n")
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let out = hunspell.cli.Out {}
+    let code: u8 = run(mut out) catch {
+        hunspell.cli.Exit { code } => code
+    }
+    out.flush()
+    code
+}

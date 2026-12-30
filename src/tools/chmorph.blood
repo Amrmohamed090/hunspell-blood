@@ -1,0 +1,53 @@
+// Port of Hunspell 1.7.6 src/tools/chmorph.cxx: changes affixes by morphological analysis and generation.
+namespace hunspell.tools.chmorph
+
+const USAGE: str = "chmorph - change affixes by morphological analysis and generation\ncorrect syntax is:\nchmorph affix_file dictionary_file file_to_convert STRING1 STRING2\nSTRINGS may be arbitrary parts of the morphological descriptions\nexample: chmorph hu.aff hu.dic hu.txt SG_2 SG_3  (convert informal Hungarian second person texts to formal third person texts)\n"
+
+const LETTERS: [u8; 52] = b"qwertzuiopasdfghjklyxcvbnmQWERTZUIOPASDFGHJKLYXCVBNM"
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = hunspell.cli.argv()
+    if args.len() < 5 {
+        hunspell.cli.err(std.bytes.of_str(USAGE))
+        return 1
+    }
+    let opened = hunspell.cli.Lines.of_file(args[2])
+    let text = hunspell.cli.Lines.of_stdin()
+    if move opened is .Some(l) {
+        text = l
+    } else {
+        hunspell.cli.err(b"Error - could not open file to check\n")
+        return 1
+    }
+    let h = hunspell.Hunspell.new(args[0], args[1], b"")
+    let p = hunspell.parsers.Parser.bytes(.Text, LETTERS)
+    let out = hunspell.cli.Out {}
+    let line: Vec<u8> = []
+    let word: Vec<u8> = []
+    while text.fgets(8192, mut line) {
+        p.put_line(line)
+        while p.next_token(mut word) {
+            // only the analyses that carry the source description take part
+            let changed: Vec<Vec<u8>> = []
+            for a in h.analyze(word) {
+                let at = hunspell.find_from(a, args[3], 0)
+                if at != hunspell.NPOS {
+                    changed.push(hunspell.cli.cat([a[0..at].to_vec(), args[4].clone(), a[at + args[3].len()..a.len()].to_vec()]))
+                }
+            }
+            if changed.len() == 0 {
+                continue
+            }
+            let forms = h.generate_as(word, changed)
+            if forms.len() > 0 {
+                p.change_token(forms[0])
+                // step over the changed word
+                let _ = p.next_token(mut word)
+            }
+        }
+        out.put(p.line())
+        out.put(b"\n")
+    }
+    out.flush()
+    0
+}

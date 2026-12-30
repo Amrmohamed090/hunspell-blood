@@ -1,0 +1,507 @@
+// Port of the interactive screen of Hunspell 1.7.6 src/tools/hunspell.cxx, on ncurses.
+namespace hunspell.cli
+
+pub extern service Curses {
+    fn initscr() -> u64 = "initscr"
+    fn endwin() -> i32 = "endwin"
+    fn cbreak() -> i32 = "cbreak"
+    fn noecho() -> i32 = "noecho"
+    fn echo() -> i32 = "echo"
+    fn nonl() -> i32 = "nonl"
+    fn intrflush(win: u64, on: i32) -> i32 = "intrflush"
+    fn wclear(win: u64) -> i32 = "wclear"
+    fn wrefresh(win: u64) -> i32 = "wrefresh"
+    fn wmove(win: u64, y: i32, x: i32) -> i32 = "wmove"
+    fn waddnstr(win: u64, @ptr s: [u8], n: i32) -> i32 = "waddnstr"
+    fn wattr_on(win: u64, attrs: u32, opts: u64) -> i32 = "wattr_on"
+    fn wattr_off(win: u64, attrs: u32, opts: u64) -> i32 = "wattr_off"
+    fn wgetch(win: u64) -> i32 = "wgetch"
+    fn wgetnstr(win: u64, @ptr mut s: [u8], n: i32) -> i32 = "wgetnstr"
+    fn getmaxx(win: u64) -> i32 = "getmaxx"
+    fn getmaxy(win: u64) -> i32 = "getmaxy"
+}
+
+const A_REVERSE: u32 = 262144
+const KEY_BACKSPACE: i32 = 263
+const INPUTLEN: u64 = 50
+const MAXPREVLINE: u64 = 4
+const MAXLNLEN: u64 = 8192
+
+/// What a question to the user came to.
+@derive(Eq, Copy)
+enum Answer {
+    // go on with the next word
+    Next
+    // write the rest of the file as it is
+    Leave
+    // stop at once and change nothing
+    Quit
+}
+
+/// Turns the terminal into a screen and returns its window.
+fn start_screen() -> u64 needs { Curses } {
+    let w = Curses.initscr()
+    Curses.cbreak()
+    Curses.noecho()
+    Curses.nonl()
+    Curses.intrflush(w, 0)
+    w
+}
+
+struct Screen {
+    win: u64
+}
+
+fn Screen.print(s: Screen, text: [u8]) needs { Curses } {
+    let t = hunspell.cstr(text)
+    if t.len() > 0 {
+        let _ = Curses.waddnstr(s.win, t, t.len().to_i32())
+    }
+}
+
+fn Screen.print_at(s: Screen, y: i32, text: [u8]) needs { Curses } {
+    if Curses.wmove(s.win, y, 0) != -1 {
+        s.print(text)
+    }
+}
+
+fn Screen.getch(s: Screen) -> i32 needs { Curses } {
+    Curses.wgetch(s.win)
+}
+
+/// Asks for a line of text.
+fn Screen.ask(s: Screen, message: [u8]) -> Vec<u8> needs { Curses } {
+    s.print(message)
+    Curses.echo()
+    let b: Vec<u8> = Vec.filled(INPUTLEN + 1, 0)
+    Curses.wgetnstr(s.win, mut b, INPUTLEN.to_i32())
+    Curses.noecho()
+    hunspell.cstr(b).to_vec()
+}
+
+/// `src` with tabs as spaces; `width` gets how many columns it takes.
+fn expand_tab(src: [u8], utf8: bool, mut width: i32) -> Vec<u8> {
+    let dest: Vec<u8> = []
+    width = 0
+    for c in src {
+        if c == 0 || c == '\r' {
+            break
+        }
+        if c == '\t' {
+            let end = 8 - width % 8
+            for _k in 0..end {
+                dest.push(' ')
+            }
+            width += end
+        } else {
+            dest.push(c)
+            if !utf8 || !hunspell.is_cont(c) {
+                width += 1
+            }
+        }
+    }
+    dest
+}
+
+/// `n` characters of `src` from character `begin`.
+fn chars(src: [u8], utf8: bool, begin: i32, n: i32) -> Vec<u8> {
+    let dest: Vec<u8> = []
+    if n == 0 {
+        return dest
+    }
+    let at: u64 = 0
+    let i: i32 = 0
+    while i < begin + n && at < src.len() {
+        if !utf8 || !hunspell.is_cont(src[at]) {
+            i += 1
+        }
+        let keep = i > begin
+        if keep {
+            dest.push(src[at])
+        }
+        at += 1
+        while utf8 && at < src.len() && hunspell.is_cont(src[at]) {
+            if keep {
+                dest.push(src[at])
+            }
+            at += 1
+        }
+    }
+    dest
+}
+
+fn count_chars(src: [u8], utf8: bool) -> i32 {
+    let n: i32 = 0
+    for c in src {
+        if !utf8 || !hunspell.is_cont(c) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Shows the word, the lines around it and the suggestions.
+fn Cli.dialogscreen(mut c: Cli, p: hunspell.parsers.Parser, token: [u8], name: [u8], info: u32, list: Vec<Vec<u8>>)
+    needs { LibC, Curses, std.sys.Stdio } {
+    let s = Screen { win: c.win }
+    let utf = same(c.ui_enc, "UTF-8")
+    let y = Curses.getmaxy(s.win)
+    let x = Curses.getmaxx(s.win)
+    Curses.wclear(s.win)
+    if (info & 2) != 0 {
+        s.print(tr("FORBIDDEN!"))
+    } else if (info & hunspell.SPELL_WARN) != 0 {
+        s.print(tr("Spelling mistake?"))
+    }
+    let shown = c.io_to_ui(token)
+    s.print(fmt(tr("\t%s\t\tFile: %s\n\n"), [shown, name.to_vec()]))
+    let lines: Vec<Vec<u8>> = []
+    let w: i32 = 0
+    for i in 0..MAXPREVLINE {
+        let l = c.io_to_ui(p.prevline(i))
+        lines.push(expand_tab(l, utf, mut w))
+    }
+    let cur = p.line()
+    let from = p.tokenpos()
+    let upto = c.io_to_ui(cur[0..from])
+    let tokenbeg: i32 = 0
+    let _ = expand_tab(upto, utf, mut tokenbeg)
+    let past = c.io_to_ui(cur[0..std.num.min(from + token.len(), cur.len())])
+    let tokenend: i32 = 0
+    let _ = expand_tab(past, utf, mut tokenend)
+    let row = (tokenend - 1) / x
+    let beginrow = std.num.min(row - tokenbeg / x, MAXPREVLINE.to_i32() - 1)
+    let ri = row
+    let prev: u64 = 0
+    let last = MAXPREVLINE.to_i32()
+    for i in 0..last {
+        s.print_at(last + 1 - i, chars(lines[prev], utf, x * row, x))
+        if i != last - 1 {
+            row -= 1
+            if row == -1 {
+                prev += 1
+                row = count_chars(lines[prev], utf) / x
+            }
+        }
+    }
+    s.print_at(last + 1 - beginrow, chars(lines[0], utf, x * (ri - beginrow), tokenbeg % x))
+    Curses.wattr_on(s.win, A_REVERSE, 0)
+    // converted anew because upstream reports a conversion error here a second time
+    s.print(c.io_to_ui(token))
+    Curses.wattr_off(s.win, A_REVERSE, 0)
+    s.print_at(last + 2, b"\n")
+    let k: u64 = 0
+    for l in list {
+        let t = c.io_to_ui(l)
+        let zero = if list.len() > 10 && k < 10 { "0" } else { "" }
+        s.print(cat([of(" $zero$k: "), t, b"\n".to_vec()]))
+        k += 1
+    }
+    s.print_at(y - 3, cat([tr("\n[SPACE] R)epl A)ccept I)nsert U)ncap S)tem Q)uit e(X)it or ? for help\n"), b"\n".to_vec()]))
+}
+
+/// The token with its first letter in lower case.
+fn Cli.lower_first(mut c: Cli, token: [u8], langnum: i32) -> Vec<u8> needs { LibC, std.sys.Stdio } {
+    let ioe = c.io()
+    let t = c.chenc(token, ioe, b"UTF-8", b"")
+    let u: Vec<u16> = []
+    let _ = hunspell.u8_u16(mut u, t)
+    if u.len() > 0 {
+        u[0] = hunspell.uni_lower(u[0], langnum)
+    }
+    let r: Vec<u8> = []
+    hunspell.u16_u8(mut r, u)
+    c.chenc(r, b"UTF-8", ioe, b"")
+}
+
+/// Whether key `ch` is the shortcut `id`, in either case.
+fn keymatch(ch: i32, id: str) -> bool needs { LibC } {
+    let t = tr(id)
+    let k = if t.len() > 0 { t[0].to_i32() } else { 0 }
+    if k >= 97 && k <= 122 {
+        return ch == k || ch == k - 32
+    }
+    if k >= 65 && k <= 90 {
+        return ch == k || ch == k + 32
+    }
+    ch == k
+}
+
+const HELP: [str; 15] = [
+    "Whenever a word is found that is not in the dictionary\nit is printed on the first line of the screen.  If the dictionary\ncontains any similar words, they are listed with a number\nnext to each one.  You have the option of replacing the word\ncompletely, or choosing one of the suggested words.\n",
+    "\nCommands are:\n\n",
+    "R	Replace the misspelled word completely.\n",
+    "Space	Accept the word this time only.\n",
+    "A	Accept the word for the rest of this session.\n",
+    "I	Accept the word, and put it in your private dictionary.\n",
+    "U	Accept and add lowercase version to private dictionary.\n",
+    "S\tAsk a stem and a model word and store them in the private dictionary.\n\tThe stem will be accepted also with the affixes of the model word.\n",
+    "0-n	Replace with one of the suggested words.\n",
+    "X	Write the rest of this file, ignoring misspellings, and start next file.\n",
+    "Q	Quit immediately. Asks for confirmation. Leaves file unchanged.\n",
+    "^Z	Suspend program. Restart with fg command.\n",
+    "?	Show this help screen.\n",
+    "\n-- Type space to continue -- \n",
+    ""
+]
+
+/// Asks what to do with a misspelled word and does it.
+fn Cli.dialog(
+    mut c: Cli, mut p: hunspell.parsers.Parser, d: u64, token: [u8], name: [u8], list: Vec<Vec<u8>>, info: u32
+) -> Answer needs { LibC, Curses, std.sys.Fs, std.sys.Stdio } {
+    let s = Screen { win: c.win }
+    let dicwords: Vec<Vec<u8>> = []
+    let first: i32 = 0
+    let n = list.len().to_i32()
+    c.dialogscreen(p, token, name, info, list)
+    while true {
+        let ch = s.getch()
+        if ch == 0 {
+            break
+        }
+        if first != 0 && (ch < 48 || ch > 57) {
+            first = 0
+            c.dialogscreen(p, token, name, info, list)
+            if ch == 27 || ch == 127 || ch == 8 || ch == KEY_BACKSPACE {
+                continue
+            }
+        }
+        if ch >= 48 && ch <= 57 {
+            if ch <= 49 && first == 0 && n > 10 {
+                first = ch
+                s.print([ch.to_u8()])
+                continue
+            }
+            c.modified = true
+            let k = ch - 48
+            if first == 49 {
+                k += 10
+            }
+            first = 0
+            if k >= n {
+                c.dialogscreen(p, token, name, info, list)
+                continue
+            }
+            let w = list[k.to_u64()].clone()
+            if c.checkapos {
+                hunspell.strrep(mut w, b"'", APOS_UTF8)
+            }
+            p.change_token(w)
+            return .Next
+        }
+        if ch == 32 {
+            return .Next
+        }
+        if ch == 63 {
+            Curses.wclear(s.win)
+            for h in HELP {
+                if h.len() > 0 {
+                    s.print(tr(h))
+                }
+            }
+            while s.getch() != 32 {}
+            c.dialogscreen(p, token, name, info, list)
+            continue
+        }
+        if ch == 12 {
+            c.dialogscreen(p, token, name, info, list)
+            continue
+        }
+        if keymatch(ch, "r") {
+            c.modified = true
+            let w = s.ask(tr("Replace with: "))
+            if w.len() == 0 {
+                c.dialogscreen(p, token, name, info, list)
+                continue
+            }
+            if c.checkapos {
+                hunspell.strrep(mut w, b"'", APOS_UTF8)
+            }
+            p.change_token(w)
+            return .Next
+        }
+        let uncap = keymatch(ch, "u")
+        let insert = keymatch(ch, "i")
+        if uncap || insert {
+            let lang = c.dics[d].d.a.langnum
+            dicwords.push(if insert { token.to_vec() } else { c.lower_first(token, lang) })
+            let saved = c.save_dicwords(mut dicwords)
+            if saved < 0 {
+                continue
+            }
+            if saved == 0 {
+                err(tr("Cannot update personal dictionary."))
+                continue
+            }
+        }
+        if uncap || insert || keymatch(ch, "a") {
+            c.modified = true
+            c.putdic(token, d, b"")
+            return .Next
+        }
+        if keymatch(ch, "s") {
+            c.modified = true
+            let stem = s.ask(tr("New word (stem): "))
+            if stem.len() == 0 {
+                c.dialogscreen(p, token, name, info, list)
+                continue
+            }
+            c.dialogscreen(p, token, name, info, list)
+            Curses.wrefresh(s.win)
+            let model = s.ask(tr("Model word (a similar dictionary word): "))
+            if model.len() == 0 {
+                c.dialogscreen(p, token, name, info, list)
+                continue
+            }
+            let entry = cat([stem.clone(), b"/".to_vec(), model.clone()])
+            if c.putdic(entry, d, b"") {
+                c.dialogscreen(p, token, name, info, list)
+                s.print(tr("Model word must be in the dictionary. Press any key!"))
+                let _ = s.getch()
+                c.dialogscreen(p, token, name, info, list)
+                continue
+            }
+            dicwords.push(entry)
+            // upstream keeps the hyphenated pair when adding it failed
+            let dashed = cat([stem, b"-/".to_vec(), model, b"-".to_vec()])
+            if c.putdic(dashed, d, b"") {
+                dicwords.push(dashed)
+            }
+            let saved = c.save_dicwords(mut dicwords)
+            if saved < 0 {
+                continue
+            }
+            if saved == 0 {
+                err(tr("Cannot update personal dictionary."))
+                continue
+            }
+            return .Next
+        }
+        if keymatch(ch, "x") {
+            return .Leave
+        }
+        if keymatch(ch, "q") {
+            if !c.modified {
+                return .Quit
+            }
+            s.print(tr("Are you sure you want to throw away your changes? "))
+            if keymatch(s.getch(), "y") {
+                return .Quit
+            }
+            c.dialogscreen(p, token, name, info, list)
+        }
+    }
+    .Next
+}
+
+/// Goes through the words of one line.
+fn Cli.interactive_line(mut c: Cli, mut p: hunspell.parsers.Parser, name: [u8]) -> Answer
+    needs { LibC, Curses, std.sys.Fs, std.sys.Stdio } {
+    let token: Vec<u8> = []
+    let d: u64 = 0
+    while p.next_token(mut token) {
+        let r = c.check(mut d, p.get_word(token))
+        if r.ok {
+            continue
+        }
+        c.dialogscreen(p, token, name, r.info, [])
+        Curses.wrefresh(c.win)
+        let w = c.io_to_dic(p.get_word(token), d)
+        hunspell.strrep(mut w, APOS_ENTITY, b"'")
+        let list: Vec<Vec<u8>> = []
+        for x in c.suggest(d, w) {
+            list.push(c.dic_to_io(x, d))
+        }
+        let a = c.dialog(mut p, d, token, name, list, r.info)
+        if a != .Next {
+            return a
+        }
+    }
+    .Next
+}
+
+/// Checks a file on the screen and writes it back when the user changed something.
+fn Cli.interactive(mut c: Cli, name: [u8], format: hunspell.parsers.Format)
+    needs { LibC, Curses, std.sys.Host } fails { Exit } {
+    let ext: Option<Vec<u8>> = .Some(basename(name, '.'))
+    let p = c.get_parser(format, ext)
+    let file = name.to_vec()
+    let odf: Option<Unzipped> = .None
+    if is_zipped_odf(p, ext) {
+        let u = try {
+            unzip_odf(name, false)?
+        } catch {
+            Exit { code } => {
+                Curses.endwin()
+                fail Exit { code }
+            }
+        }
+        file = u.file.clone()
+        odf = .Some(u)
+    }
+    let text = Lines {}
+    let got = Lines.of_file(file)
+    if move got is .Some(l) {
+        text = l
+    } else {
+        perror(tr("Can't open inputfile"))
+        Curses.endwin()
+        fail Exit { code: 1 }
+    }
+    let result: Vec<u8> = []
+    let checking = true
+    let buf: Vec<u8> = []
+    while text.fgets(MAXLNLEN, mut buf) {
+        if !checking {
+            result.push_bytes(hunspell.cstr(buf))
+            continue
+        }
+        p.put_line(buf)
+        let a = c.interactive_line(mut p, name)
+        result.push_bytes(p.line())
+        if a == .Quit {
+            Curses.wclear(c.win)
+            Curses.wrefresh(c.win)
+            if odf is .Some(u) {
+                remove_odf(u)
+            }
+            Curses.endwin()
+            fail Exit { code: 0 }
+        }
+        if a == .Leave {
+            checking = false
+        }
+    }
+    if c.modified {
+        if !rewrite(file, result) {
+            perror(tr("Can't open outputfile"))
+        } else if odf is .Some(_) {
+            let cmd = cat([b"zip -j \"".to_vec(), file_operand(name), b"\" \"".to_vec(), file_operand(file), b"\"".to_vec()])
+            if system(cmd) != 0 {
+                perror(b"write failed")
+            }
+        }
+    }
+    if odf is .Some(u) {
+        remove_odf(u)
+    }
+}
+
+/// Writes `bytes` over a file in place, keeping its owner, mode and links.
+fn rewrite(path: [u8], bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let p = std.path.OsPath.from_bytes(path)
+    try {
+        let fd = std.sys.Fs.open_mode_os(p, .Truncate, 438)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+fn end_screen(w: u64) needs { Curses } {
+    Curses.wclear(w)
+    Curses.wrefresh(w)
+    let _ = Curses.endwin()
+}

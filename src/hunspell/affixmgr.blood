@@ -1,0 +1,1335 @@
+// Port of Hunspell 1.7.6 src/hunspell/affixmgr.cxx: the affix manager's data and the .aff parser.
+// Affix entries live in two vectors and link by index. Their strings sit in `Store.text` and their
+// continuation flags in `Store.flags`, so an entry is plain copyable data.
+namespace hunspell
+
+pub const AE_XPRODUCT: u8 = 1
+pub const AE_UTF8: u8 = 2
+pub const AE_ALIASF: u8 = 4
+pub const AE_ALIASM: u8 = 8
+pub const AE_REDUNDANTCOND: u8 = 32
+
+pub const IN_CPD_NOT: u8 = 0
+pub const IN_CPD_BEGIN: u8 = 1
+pub const IN_CPD_END: u8 = 2
+pub const IN_CPD_OTHER: u8 = 3
+
+/// A prefix or suffix rule (`AffEntry` with `PfxEntry` or `SfxEntry`).
+@derive(Copy)
+pub struct Aff {
+    // text before the root for a prefix, after it for a suffix
+    appnd: u32 = 0
+    applen: u32 = 0
+    // the string the search tree is keyed by: `appnd`, reversed for a suffix
+    key: u32 = 0
+    strip: u32 = 0
+    striplen: u32 = 0
+    cond: u32 = 0
+    condlen: u32 = 0
+    // morphological data, NONE when absent
+    morph: u32 = 4294967295
+    cont: u32 = 0
+    contlen: u16 = 0
+    flag: u16 = 0
+    numconds: u8 = 0
+    opts: u8 = 0
+    xprod: u8 = 0
+    // CONT_ values: which of the special flags are in its continuation classes
+    marks: u8 = 0
+    line: i32 = 0
+    headerline: i32 = 0
+    next: u32 = 4294967295
+    nexteq: u32 = 4294967295
+    nextne: u32 = 4294967295
+    flgnxt: u32 = 4294967295
+}
+
+pub const CONT_ONLYINCOMPOUND: u8 = 1
+pub const CONT_NEEDAFFIX: u8 = 2
+pub const CONT_CIRCUMFIX: u8 = 4
+pub const CONT_PERMIT: u8 = 8
+pub const CONT_ANY: u8 = 16
+
+/// A CHECKCOMPOUNDPATTERN row.
+pub struct PatEntry {
+    pattern: Vec<u8> = []
+    pattern2: Vec<u8> = []
+    pattern3: Vec<u8> = []
+    cond: u16 = 0
+    cond2: u16 = 0
+}
+
+/// What a walk along the rules needs of each: the first 8 bytes of its key and the links.
+@derive(Copy)
+pub struct Hop {
+    key: u64
+    mask: u64
+    len: u32
+    nexteq: u32
+    nextne: u32
+    // the key is longer or has a dot, which stands for any character
+    more: bool
+    marks: u8
+}
+
+/// Prefixes or suffixes with their two indexes.
+pub struct AffSet {
+    hops: Vec<Hop>
+    ents: Vec<Aff>
+    // first entry by the first byte of its key; slot 0 is for empty keys
+    start: Vec<u32>
+    // first entry by the low byte of its flag
+    flag: Vec<u32>
+}
+
+fn AffSet.new() -> AffSet {
+    AffSet { hops: [], ents: [], start: Vec.filled(256, NONE), flag: Vec.filled(256, NONE) }
+}
+
+/// The dictionaries and the affix data: everything a check only reads.
+pub struct AffixMgr {
+    store: Store
+    dics: Vec<HashMgr>
+    pfx: AffSet
+    sfx: AffSet
+    keystring: Vec<u8> = []
+    trystring: Vec<u8> = []
+    encoding: Vec<u8> = []
+    cs: u64 = 0
+    utf8: bool = false
+    complexprefixes: bool = false
+    compoundflag: u16 = 0
+    compoundbegin: u16 = 0
+    compoundmiddle: u16 = 0
+    compoundend: u16 = 0
+    compoundroot: u16 = 0
+    compoundforbidflag: u16 = 0
+    compoundpermitflag: u16 = 0
+    compoundmoresuffixes: bool = false
+    checkcompounddup: bool = false
+    checkcompoundrep: bool = false
+    checkcompoundcase: bool = false
+    checkcompoundtriple: bool = false
+    simplifiedtriple: bool = false
+    forbiddenword: u16 = 65510
+    nosuggest: u16 = 0
+    nongramsuggest: u16 = 0
+    needaffix: u16 = 0
+    cpdmin: i32 = -1
+    iconv: Option<RepList>
+    oconv: Option<RepList>
+    parsedmap: bool = false
+    maptable: Vec<Vec<Vec<u8>>> = []
+    parsedbreak: bool = false
+    breaktable: Vec<Vec<u8>> = []
+    parsedcheckcpd: bool = false
+    checkcpdtable: Vec<PatEntry> = []
+    simplifiedcpd: bool = false
+    parseddefcpd: bool = false
+    defcpdtable: Vec<Vec<u16>> = []
+    phone: Option<PhoneTable>
+    maxngramsugs: i32 = -1
+    maxcpdsugs: i32 = -1
+    maxdiff: i32 = -1
+    onlymaxdiff: bool = false
+    nosplitsugs: bool = false
+    sugswithdots: bool = false
+    cpdwordmax: i32 = -1
+    cpdmaxsyllable: i32 = 0
+    cpdvowels: Vec<u8> = []
+    cpdvowels16: Vec<u16> = []
+    cpdsyllablenum: Vec<u8> = []
+    checknum: bool = false
+    wordchars: Vec<u8> = []
+    wordchars16: Vec<u16> = []
+    ignorechars: Vec<u8> = []
+    ignorechars16: Vec<u16> = []
+    version: Vec<u8> = []
+    lang: Vec<u8> = []
+    langnum: i32 = 0
+    lemma_present: u16 = 0
+    circumfix: u16 = 0
+    onlyincompound: u16 = 0
+    keepcase: u16 = 0
+    forceucase: u16 = 0
+    warnflag: u16 = 0
+    forbidwarn: bool = false
+    substandard: u16 = 0
+    checksharps: bool = false
+    fullstrip: bool = false
+    havecontclass: bool = false
+    contclasses: Vec<bool>
+}
+
+/// Loads the dictionary and then the affix file, as `HunspellImpl`'s constructor does.
+pub fn AffixMgr.load(affpath: [u8], dpath: [u8], key: [u8]) -> AffixMgr
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    let store = Store {}
+    let dic = HashMgr.load(mut store, dpath, affpath, key)
+    let dics: Vec<HashMgr> = []
+    dics.push(dic)
+    let a = AffixMgr {
+        store, dics, pfx: AffSet.new(), sfx: AffSet.new(), iconv: .None, oconv: .None, phone: .None,
+        contclasses: Vec.filled(65536, false),
+    }
+    if !a.parse_file(affpath, key) {
+        warn([b"Failure loading aff file ".to_vec(), affpath.to_vec(), b"\n".to_vec()])
+    }
+    if !a.utf8 {
+        if a.encoding.len() == 0 {
+            assign(mut a.encoding, b"ISO8859-1")
+        }
+        a.cs = get_current_cs(a.encoding)
+        for i in 0u64..256u64 {
+            let c = i.to_u8()
+            if cs_upper(a.cs, c) != cs_lower(a.cs, c) && find_char(a.wordchars, c, 0) == NPOS {
+                a.wordchars.push(c)
+            }
+        }
+    }
+    if !a.parsedbreak {
+        a.breaktable = [b"-".to_vec(), b"^-".to_vec(), b"-$".to_vec()]
+        a.parsedbreak = true
+    }
+    if a.cpdmin == -1 {
+        a.cpdmin = 3
+    }
+    if a.keystring.len() == 0 {
+        assign(mut a.keystring, b"qwertyuiop|asdfghjkl|zxcvbnm")
+    }
+    a
+}
+
+/// Loads one more word list (`add_dic`).
+pub fn AffixMgr.add_dic(mut a: AffixMgr, dpath: [u8], affpath: [u8], key: [u8])
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    let d = HashMgr.load(mut a.store, dpath, affpath, key)
+    a.dics.push(d)
+}
+
+/// A string of the text pool.
+@inline
+pub fn AffixMgr.str(a: AffixMgr, at: u32, len: u32) -> [u8] {
+    a.store.text[at.to_u64()..at.to_u64() + len.to_u64()]
+}
+
+@inline
+pub fn AffixMgr.cont(a: AffixMgr, e: Aff) -> [u16] {
+    a.store.flags[e.cont.to_u64()..e.cont.to_u64() + e.contlen.to_u64()]
+}
+
+/// `TESTAFF` on the continuation flags of a rule.
+@inline
+pub fn AffixMgr.cont_has(a: AffixMgr, e: Aff, flag: u16) -> bool {
+    e.contlen != 0 && sorted_has(a.cont(e), flag)
+}
+
+@inline
+pub fn AffixMgr.encoding_name(a: AffixMgr) -> [u8] {
+    a.encoding
+}
+
+/// Finds a root word in the first dictionary that has it. `w` holds no NUL.
+@inline
+pub fn AffixMgr.lookup(a: AffixMgr, w: [u8]) -> u32 {
+    a.lookup_hashed(w, hash_word(w))
+}
+
+@inline
+pub fn AffixMgr.lookup_hashed(a: AffixMgr, w: [u8], hv: u64) -> u32 {
+    for i in 0..a.dics.len() {
+        let h = a.dics[i].lookup_hashed(a.store, w, hv)
+        if h != NONE {
+            return h
+        }
+    }
+    NONE
+}
+
+@inline
+pub fn AffixMgr.hf(a: AffixMgr, h: u32, flag: u16) -> bool {
+    a.store.has_flag(h, flag)
+}
+
+pub fn AffixMgr.get_compound(a: AffixMgr) -> bool {
+    a.compoundflag != 0 || a.compoundbegin != 0 || a.defcpdtable.len() > 0
+}
+
+pub fn AffixMgr.encode_flag(a: AffixMgr, f: u16) -> Vec<u8> {
+    a.dics[0].encode_flag(f)
+}
+
+fn AffixMgr.flag_opt(a: AffixMgr, line: [u8], mut out: u16) -> bool {
+    if out != 0 && out < 65510 {
+        return false
+    }
+    let s: Vec<u8> = []
+    if !parse_string(line, mut s) {
+        return false
+    }
+    out = a.dics[0].decode_flag(s)
+    true
+}
+
+fn num_opt(line: [u8], mut out: i32) -> bool {
+    if out != -1 {
+        return false
+    }
+    let s: Vec<u8> = []
+    if !parse_string(line, mut s) {
+        return false
+    }
+    out = atoi(s)
+    true
+}
+
+fn AffixMgr.parse_file(mut a: AffixMgr, affpath: [u8], key: [u8]) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let af = FileMgr.open(affpath, key)
+    let line: Vec<u8> = []
+    let first = true
+    let ok = true
+    while ok && af.getline(mut line) {
+        chomp(mut line)
+        if first {
+            first = false
+            strip_bom(mut line)
+        }
+        ok = a.parse_line(line, mut af)
+    }
+    tree_to_list(mut a.pfx)
+    tree_to_list(mut a.sfx)
+    // upstream leaves the tree links in place after an error
+    if ok {
+        order_links(mut a.pfx, a.store)
+        order_links(mut a.sfx, a.store)
+    }
+    for i in 0..a.pfx.ents.len() {
+        let m = a.marks_of(a.pfx.ents[i])
+        a.pfx.ents[i].marks = m
+    }
+    for i in 0..a.sfx.ents.len() {
+        let m = a.marks_of(a.sfx.ents[i])
+        a.sfx.ents[i].marks = m
+    }
+    make_hops(mut a.pfx, a.store)
+    make_hops(mut a.sfx, a.store)
+    ok
+}
+
+fn AffixMgr.marks_of(a: AffixMgr, e: Aff) -> u8 {
+    let m: u8 = 0
+    if e.contlen > 0 {
+        m |= CONT_ANY
+    }
+    if a.cont_has(e, a.onlyincompound) {
+        m |= CONT_ONLYINCOMPOUND
+    }
+    if a.cont_has(e, a.needaffix) {
+        m |= CONT_NEEDAFFIX
+    }
+    if a.cont_has(e, a.circumfix) {
+        m |= CONT_CIRCUMFIX
+    }
+    if a.cont_has(e, a.compoundpermitflag) {
+        m |= CONT_PERMIT
+    }
+    m
+}
+
+/// Handles one line of the affix file; false stops the reading.
+fn AffixMgr.parse_line(mut a: AffixMgr, line: [u8], mut af: FileMgr) -> bool needs { std.sys.Stdio } {
+    if line.len() == 0 {
+        return true
+    }
+    let c = line[0]
+    if c == 'P' || c == 'S' {
+        let at: u8 = 0
+        if starts(line, b"PFX") {
+            at = if a.complexprefixes { 'S' } else { 'P' }
+        } else if starts(line, b"SFX") {
+            at = if a.complexprefixes { 'P' } else { 'S' }
+        }
+        if at != 0 {
+            return a.parse_affix(line, at, mut af)
+        }
+    }
+    if starts(line, b"KEY") {
+        return parse_string(line, mut a.keystring)
+    }
+    if starts(line, b"TRY") {
+        return parse_string(line, mut a.trystring)
+    }
+    if starts(line, b"SET") {
+        if !parse_string(line, mut a.encoding) {
+            return false
+        }
+        if eq(a.encoding, b"UTF-8") {
+            a.utf8 = true
+        }
+        return true
+    }
+    if starts(line, b"COMPLEXPREFIXES") {
+        a.complexprefixes = true
+        return true
+    }
+    if starts(line, b"COMPOUND") {
+        return a.parse_compound_line(line, mut af)
+    }
+    if starts(line, b"CHECK") {
+        if starts(line, b"CHECKCOMPOUNDDUP") {
+            a.checkcompounddup = true
+        } else if starts(line, b"CHECKCOMPOUNDREP") {
+            a.checkcompoundrep = true
+        } else if starts(line, b"CHECKCOMPOUNDTRIPLE") {
+            a.checkcompoundtriple = true
+        } else if starts(line, b"CHECKCOMPOUNDCASE") {
+            a.checkcompoundcase = true
+        } else if starts(line, b"CHECKNUM") {
+            a.checknum = true
+        } else if starts(line, b"CHECKSHARPS") {
+            a.checksharps = true
+        } else if starts(line, b"CHECKCOMPOUNDPATTERN") {
+            return a.parse_checkcpd(line, mut af)
+        }
+        return true
+    }
+    if starts(line, b"SIMPLIFIEDTRIPLE") {
+        a.simplifiedtriple = true
+    } else if starts(line, b"NOSUGGEST") {
+        let f = a.nosuggest
+        let ok = a.flag_opt(line, mut f)
+        a.nosuggest = f
+        return ok
+    } else if starts(line, b"NONGRAMSUGGEST") {
+        let f = a.nongramsuggest
+        let ok = a.flag_opt(line, mut f)
+        a.nongramsuggest = f
+        return ok
+    } else if starts(line, b"FORBIDDENWORD") {
+        let f = a.forbiddenword
+        let ok = a.flag_opt(line, mut f)
+        a.forbiddenword = f
+        return ok
+    } else if starts(line, b"LEMMA_PRESENT") {
+        let f = a.lemma_present
+        let ok = a.flag_opt(line, mut f)
+        a.lemma_present = f
+        return ok
+    } else if starts(line, b"CIRCUMFIX") {
+        let f = a.circumfix
+        let ok = a.flag_opt(line, mut f)
+        a.circumfix = f
+        return ok
+    } else if starts(line, b"ONLYINCOMPOUND") {
+        let f = a.onlyincompound
+        let ok = a.flag_opt(line, mut f)
+        a.onlyincompound = f
+        return ok
+    } else if starts(line, b"PSEUDOROOT") || starts(line, b"NEEDAFFIX") {
+        let f = a.needaffix
+        let ok = a.flag_opt(line, mut f)
+        a.needaffix = f
+        return ok
+    } else if starts(line, b"SYLLABLENUM") {
+        return parse_string(line, mut a.cpdsyllablenum)
+    } else if starts(line, b"WORDCHARS") {
+        return parse_array(line, mut a.wordchars, mut a.wordchars16, a.utf8)
+    } else if starts(line, b"IGNORE") {
+        return parse_array(line, mut a.ignorechars, mut a.ignorechars16, a.utf8)
+    } else if starts(line, b"ICONV") {
+        return parse_conv(line, mut af, mut a.iconv, b"ICONV")
+    } else if starts(line, b"OCONV") {
+        return parse_conv(line, mut af, mut a.oconv, b"OCONV")
+    } else if starts(line, b"PHONE") {
+        return a.parse_phone(line, mut af)
+    } else if starts(line, b"MAP") {
+        return a.parse_map(line, mut af)
+    } else if starts(line, b"BREAK") {
+        return a.parse_break(line, mut af)
+    } else if starts(line, b"LANG") {
+        if !parse_string(line, mut a.lang) {
+            return false
+        }
+        a.langnum = get_lang_num(a.lang)
+    } else if starts(line, b"VERSION") {
+        let at: u64 = 7
+        while at < line.len() && (line[at] == ' ' || line[at] == '\t') {
+            at += 1
+        }
+        if at < line.len() {
+            assign(mut a.version, line[at..line.len()])
+        }
+    } else if starts(line, b"MAXNGRAMSUGS") {
+        return num_opt(line, mut a.maxngramsugs)
+    } else if starts(line, b"ONLYMAXDIFF") {
+        a.onlymaxdiff = true
+    } else if starts(line, b"MAXDIFF") {
+        return num_opt(line, mut a.maxdiff)
+    } else if starts(line, b"MAXCPDSUGS") {
+        return num_opt(line, mut a.maxcpdsugs)
+    } else if starts(line, b"NOSPLITSUGS") {
+        a.nosplitsugs = true
+    } else if starts(line, b"FULLSTRIP") {
+        a.fullstrip = true
+    } else if starts(line, b"SUGSWITHDOTS") {
+        a.sugswithdots = true
+    } else if starts(line, b"KEEPCASE") {
+        let f = a.keepcase
+        let ok = a.flag_opt(line, mut f)
+        a.keepcase = f
+        return ok
+    } else if starts(line, b"FORCEUCASE") {
+        let f = a.forceucase
+        let ok = a.flag_opt(line, mut f)
+        a.forceucase = f
+        return ok
+    } else if starts(line, b"WARN") {
+        let f = a.warnflag
+        let ok = a.flag_opt(line, mut f)
+        a.warnflag = f
+        return ok
+    } else if starts(line, b"FORBIDWARN") {
+        a.forbidwarn = true
+    } else if starts(line, b"SUBSTANDARD") {
+        let f = a.substandard
+        let ok = a.flag_opt(line, mut f)
+        a.substandard = f
+        return ok
+    }
+    true
+}
+
+fn AffixMgr.parse_compound_line(mut a: AffixMgr, line: [u8], mut af: FileMgr) -> bool needs { std.sys.Stdio } {
+    let begins = starts(line, b"COMPOUNDBEGIN")
+    let ends = starts(line, b"COMPOUNDEND")
+    if starts(line, b"COMPOUNDFLAG") {
+        let f = a.compoundflag
+        let ok = a.flag_opt(line, mut f)
+        a.compoundflag = f
+        return ok
+    } else if (begins && !a.complexprefixes) || (ends && a.complexprefixes) {
+        let f = a.compoundbegin
+        let ok = a.flag_opt(line, mut f)
+        a.compoundbegin = f
+        return ok
+    } else if begins || ends {
+        let f = a.compoundend
+        let ok = a.flag_opt(line, mut f)
+        a.compoundend = f
+        return ok
+    } else if starts(line, b"COMPOUNDMIDDLE") {
+        let f = a.compoundmiddle
+        let ok = a.flag_opt(line, mut f)
+        a.compoundmiddle = f
+        return ok
+    } else if starts(line, b"COMPOUNDWORDMAX") {
+        return num_opt(line, mut a.cpdwordmax)
+    } else if starts(line, b"COMPOUNDROOT") {
+        let f = a.compoundroot
+        let ok = a.flag_opt(line, mut f)
+        a.compoundroot = f
+        return ok
+    } else if starts(line, b"COMPOUNDPERMITFLAG") {
+        let f = a.compoundpermitflag
+        let ok = a.flag_opt(line, mut f)
+        a.compoundpermitflag = f
+        return ok
+    } else if starts(line, b"COMPOUNDFORBIDFLAG") {
+        let f = a.compoundforbidflag
+        let ok = a.flag_opt(line, mut f)
+        a.compoundforbidflag = f
+        return ok
+    } else if starts(line, b"COMPOUNDMORESUFFIXES") {
+        a.compoundmoresuffixes = true
+    } else if starts(line, b"COMPOUNDMIN") {
+        if !num_opt(line, mut a.cpdmin) {
+            return false
+        }
+        if a.cpdmin < 1 {
+            a.cpdmin = 1
+        }
+    } else if starts(line, b"COMPOUNDSYLLABLE") {
+        return a.parse_cpdsyllable(line)
+    } else if starts(line, b"COMPOUNDRULE") {
+        return a.parse_defcpd(line, mut af)
+    }
+    true
+}
+
+/// The blank-separated pieces of a line.
+fn pieces(line: [u8]) -> Vec<Piece> {
+    let r: Vec<Piece> = []
+    let p = strsep(line, 0)
+    while p.from != line.len() {
+        r.push(p)
+        p = strsep(line, p.to)
+    }
+    r
+}
+
+fn AffixMgr.parse_cpdsyllable(mut a: AffixMgr, line: [u8]) -> bool {
+    let ps = pieces(line)
+    if ps.len() > 1 {
+        a.cpdmaxsyllable = atoi(line[ps[1].from..ps[1].to])
+    }
+    if ps.len() > 2 {
+        let v = line[ps[2].from..ps[2].to]
+        if a.utf8 {
+            u8_u16(mut a.cpdvowels16, v)
+            a.cpdvowels16.sort_unstable()
+        } else {
+            assign(mut a.cpdvowels, v)
+            a.cpdvowels.sort_unstable()
+        }
+    }
+    if ps.len() < 2 {
+        return false
+    }
+    if ps.len() == 2 {
+        assign(mut a.cpdvowels, b"AEIOUaeiou")
+    }
+    true
+}
+
+fn parse_conv(line: [u8], mut af: FileMgr, mut rl: Option<RepList>, keyword: [u8]) -> bool needs { std.sys.Stdio } {
+    if rl is .Some(_) {
+        return false
+    }
+    let num = table_count(line)
+    if num < 1 {
+        return false
+    }
+    let r = RepList.new()
+    let nl: Vec<u8> = []
+    let ok = true
+    for _j in 0..num {
+        if !af.getline(mut nl) {
+            ok = false
+            break
+        }
+        chomp(mut nl)
+        let ps = pieces(nl)
+        if ps.len() > 0 && !starts(nl[ps[0].from..nl.len()], keyword) {
+            return false
+        }
+        if ps.len() < 3 {
+            ok = false
+            break
+        }
+        r.add(nl[ps[1].from..ps[1].to], nl[ps[2].from..ps[2].to])
+    }
+    rl = .Some(r)
+    ok
+}
+
+fn AffixMgr.parse_phone(mut a: AffixMgr, line: [u8], mut af: FileMgr) -> bool needs { std.sys.Stdio } {
+    if a.phone is .Some(_) {
+        return false
+    }
+    let num = table_count(line)
+    if num < 1 {
+        return false
+    }
+    let t = PhoneTable {}
+    let nl: Vec<u8> = []
+    for _j in 0..num {
+        if !af.getline(mut nl) {
+            return false
+        }
+        chomp(mut nl)
+        let ps = pieces(nl)
+        if ps.len() < 3 || !starts(nl[ps[0].from..nl.len()], b"PHONE") {
+            return false
+        }
+        t.rules.push(nl[ps[1].from..ps[1].to].to_vec())
+        let r = nl[ps[2].from..ps[2].to].to_vec()
+        strrep(mut r, b"_", b"")
+        t.rules.push(r)
+    }
+    t.rules.push([])
+    t.rules.push([])
+    t.init_hash()
+    a.phone = .Some(t)
+    true
+}
+
+/// Splits `pattern/flag`, giving back the flag or 0.
+fn AffixMgr.pattern_flag(a: AffixMgr, mut pat: Vec<u8>, src: [u8]) -> u16 {
+    let slash = find_char(src, '/', 0)
+    if slash == NPOS {
+        assign(mut pat, src)
+        return 0
+    }
+    assign(mut pat, src[0..slash])
+    a.dics[0].decode_flag(src[slash + 1..src.len()])
+}
+
+fn AffixMgr.parse_checkcpd(mut a: AffixMgr, line: [u8], mut af: FileMgr) -> bool needs { std.sys.Stdio } {
+    if a.parsedcheckcpd {
+        return false
+    }
+    a.parsedcheckcpd = true
+    let num = table_count(line)
+    if num < 1 {
+        return false
+    }
+    let nl: Vec<u8> = []
+    for _j in 0..num {
+        if !af.getline(mut nl) {
+            return false
+        }
+        chomp(mut nl)
+        let ps = pieces(nl)
+        let e = PatEntry {}
+        if ps.len() > 0 && !starts(nl[ps[0].from..nl.len()], b"CHECKCOMPOUNDPATTERN") {
+            a.checkcpdtable.clear()
+            return false
+        }
+        if ps.len() > 1 {
+            e.cond = a.pattern_flag(mut e.pattern, nl[ps[1].from..ps[1].to])
+        }
+        if ps.len() > 2 {
+            e.cond2 = a.pattern_flag(mut e.pattern2, nl[ps[2].from..ps[2].to])
+        }
+        if ps.len() > 3 {
+            assign(mut e.pattern3, nl[ps[3].from..ps[3].to])
+            a.simplifiedcpd = true
+        }
+        a.checkcpdtable.push(e)
+    }
+    true
+}
+
+fn AffixMgr.parse_defcpd(mut a: AffixMgr, line: [u8], mut af: FileMgr) -> bool needs { std.sys.Stdio } {
+    if a.parseddefcpd {
+        return false
+    }
+    a.parseddefcpd = true
+    let num = table_count(line)
+    if num < 1 {
+        return false
+    }
+    let nl: Vec<u8> = []
+    for _j in 0..num {
+        if !af.getline(mut nl) {
+            return false
+        }
+        chomp(mut nl)
+        let ps = pieces(nl)
+        let rule: Vec<u16> = []
+        if ps.len() > 0 && !starts(nl[ps[0].from..nl.len()], b"COMPOUNDRULE") {
+            a.defcpdtable.push(rule)
+            return false
+        }
+        if ps.len() > 1 {
+            let w = nl[ps[1].from..ps[1].to]
+            if find_char(w, '(', 0) != NPOS {
+                // flags in parentheses
+                let k: u64 = 0
+                while k < w.len() {
+                    let b = k
+                    let e = k + 1
+                    if w[k] == '(' {
+                        let par = find_char(w, ')', k)
+                        if par != NPOS {
+                            b = k + 1
+                            e = par
+                            k = par
+                        }
+                    }
+                    if w[b] == '*' || w[b] == '?' {
+                        rule.push(w[b].to_u16())
+                    } else {
+                        a.dics[0].decode_flags(mut rule, w[b..e], true)
+                    }
+                    k += 1
+                }
+            } else {
+                a.dics[0].decode_flags(mut rule, w, true)
+            }
+        }
+        let empty = rule.len() == 0
+        a.defcpdtable.push(rule)
+        if empty {
+            return false
+        }
+    }
+    true
+}
+
+fn AffixMgr.parse_map(mut a: AffixMgr, line: [u8], mut af: FileMgr) -> bool needs { std.sys.Stdio } {
+    if a.parsedmap {
+        return false
+    }
+    a.parsedmap = true
+    let num = table_count(line)
+    if num < 1 {
+        return false
+    }
+    let nl: Vec<u8> = []
+    for _j in 0..num {
+        if !af.getline(mut nl) {
+            return false
+        }
+        chomp(mut nl)
+        let ps = pieces(nl)
+        let row: Vec<Vec<u8>> = []
+        if ps.len() > 0 && !starts(nl[ps[0].from..nl.len()], b"MAP") {
+            a.maptable.push(row)
+            return false
+        }
+        if ps.len() > 1 {
+            let w = nl[ps[1].from..ps[1].to]
+            let k: u64 = 0
+            while k < w.len() {
+                let b = k
+                let e = k + 1
+                if w[k] == '(' {
+                    let par = find_char(w, ')', k)
+                    if par != NPOS {
+                        b = k + 1
+                        e = par
+                        k = par
+                    }
+                } else if a.utf8 && w[k] >= 192 {
+                    while e < w.len() && is_cont(w[e]) {
+                        e += 1
+                    }
+                    k = e - 1
+                }
+                row.push(w[b..e].to_vec())
+                k += 1
+            }
+        }
+        let empty = row.len() == 0
+        a.maptable.push(row)
+        if empty {
+            return false
+        }
+    }
+    true
+}
+
+fn AffixMgr.parse_break(mut a: AffixMgr, line: [u8], mut af: FileMgr) -> bool needs { std.sys.Stdio } {
+    if a.parsedbreak {
+        return false
+    }
+    a.parsedbreak = true
+    let hd = pieces(line)
+    if hd.len() < 2 {
+        return false
+    }
+    let num = atoi(line[hd[1].from..hd[1].to])
+    if num < 0 {
+        return false
+    }
+    if num == 0 {
+        return true
+    }
+    let nl: Vec<u8> = []
+    for _j in 0..num {
+        if !af.getline(mut nl) {
+            return false
+        }
+        chomp(mut nl)
+        let ps = pieces(nl)
+        if ps.len() > 0 && !starts(nl[ps[0].from..nl.len()], b"BREAK") {
+            return false
+        }
+        if ps.len() > 1 {
+            a.breaktable.push(nl[ps[1].from..ps[1].to].to_vec())
+        }
+    }
+    a.breaktable.len() == num.to_u64()
+}
+
+/// Turns a condition around, so that a group keeps its meaning once its text has been reversed.
+pub fn reverse_condition(mut p: Vec<u8>) {
+    let neg = false
+    let i = p.len()
+    let n = p.len()
+    while i > 0 {
+        i -= 1
+        let k = i
+        let c = p[k]
+        if c == '[' {
+            if neg {
+                p[k + 1] = '['
+            } else {
+                p[k] = ']'
+            }
+        } else if c == ']' {
+            p[k] = '['
+            if neg {
+                p[k + 1] = '^'
+            }
+            neg = false
+        } else if c == '^' {
+            if k + 1 < n && p[k + 1] == ']' {
+                neg = true
+            } else if neg {
+                p[k + 1] = c
+            }
+        } else if neg {
+            p[k + 1] = c
+        }
+    }
+}
+
+/// How many characters a condition tests: a group counts as one.
+fn AffixMgr.condlen(a: AffixMgr, s: [u8]) -> u64 {
+    let l: u64 = 0
+    let group = false
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '[' {
+            group = true
+            l += 1
+            i += 1
+        } else if s[i] == ']' {
+            group = false
+            i += 1
+        } else if group {
+            i += 1
+        } else {
+            l += 1
+            i = if a.utf8 { utf8_next(s, i) } else { i + 1 }
+        }
+    }
+    l
+}
+
+fn AffixMgr.encodeit(mut a: AffixMgr, mut e: Aff, cs: [u8]) -> bool {
+    if eq(cs, b".") {
+        e.numconds = 0
+        return true
+    }
+    let n = a.condlen(cs)
+    if n > 255 {
+        return false
+    }
+    e.numconds = n.to_u8()
+    e.cond = a.store.add_text(cs)
+    e.condlen = cs.len().to_u32()
+    true
+}
+
+/// Whether the stripping already forces the condition.
+fn AffixMgr.redundant_condition(a: AffixMgr, at: u8, strip: [u8], cond: [u8]) -> bool {
+    let sl = strip.len()
+    let cl = cond.len()
+    if at == 'P' {
+        if starts(strip, cond) {
+            return true
+        }
+        if a.utf8 {
+            return false
+        }
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < sl && j < cl {
+            if cond[j] != '[' {
+                if cond[j] != strip[i] {
+                    return false
+                }
+            } else {
+                let neg = at0(cond, j + 1) == '^'
+                let hit = false
+                while true {
+                    j += 1
+                    if strip[i] == at0(cond, j) {
+                        hit = true
+                    }
+                    if !(j + 1 < cl && at0(cond, j) != ']') {
+                        break
+                    }
+                }
+                if j + 1 == cl && cond[j] != ']' {
+                    return false
+                }
+                if neg == hit {
+                    return false
+                }
+            }
+            i += 1
+            j += 1
+        }
+        return j >= cl
+    }
+    if std.bytes.ends_with(strip, cond) {
+        return true
+    }
+    if a.utf8 {
+        return false
+    }
+    let i = sl.to_i64() - 1
+    let j = cl.to_i64() - 1
+    while i >= 0 && j >= 0 {
+        let s = strip[i.to_u64()]
+        if cond[j.to_u64()] != ']' {
+            if cond[j.to_u64()] != s {
+                return false
+            }
+        } else if j > 0 {
+            let hit = false
+            while true {
+                j -= 1
+                if s == cond[j.to_u64()] {
+                    hit = true
+                }
+                if !(j > 0 && cond[j.to_u64()] != '[') {
+                    break
+                }
+            }
+            if j == 0 && cond[0] != '[' {
+                return false
+            }
+            let neg = at0(cond, j.to_u64() + 1) == '^'
+            if neg == hit {
+                return false
+            }
+        }
+        i -= 1
+        j -= 1
+    }
+    j < 0
+}
+
+fn AffixMgr.parse_affix(mut a: AffixMgr, line: [u8], at: u8, mut af: FileMgr) -> bool needs { std.sys.Stdio } {
+    let headerline = af.linenum
+    let hd = pieces(line)
+    if hd.len() < 4 {
+        return false
+    }
+    let aflag = a.dics[0].decode_flag(line[hd[1].from..hd[1].to])
+    let xprod = line[hd[2].from]
+    let num = atoi(line[hd[3].from..hd[3].to])
+    if num <= 0 {
+        return false
+    }
+    let opts: u8 = if xprod == 'Y' { AE_XPRODUCT } else { 0 }
+    if a.utf8 {
+        opts = opts | AE_UTF8
+    }
+    if a.dics[0].aliasf.len() > 0 {
+        opts = opts | AE_ALIASF
+    }
+    let alias_m = a.dics[0].aliasm.len() > 0
+    if alias_m {
+        opts = opts | AE_ALIASM
+    }
+    let list: Vec<Aff> = []
+    let nl: Vec<u8> = []
+    for ent in 0..num {
+        if !af.getline(mut nl) {
+            return false
+        }
+        chomp(mut nl)
+        let ps = pieces(nl)
+        let e = Aff { opts: opts, flag: aflag }
+        if ent > 0 {
+            // upstream masks the first entry's options, which drops its redundant-condition mark
+            e.opts = list[0].opts & (AE_XPRODUCT | AE_UTF8 | AE_ALIASF | AE_ALIASM)
+        }
+        if ps.len() > 1 && a.dics[0].decode_flag(nl[ps[1].from..ps[1].to]) != aflag {
+            return false
+        }
+        let strip: Vec<u8> = []
+        if ps.len() > 2 {
+            strip.push_bytes(nl[ps[2].from..ps[2].to])
+            if a.complexprefixes {
+                reverse_by(a.utf8, mut strip)
+            }
+            if eq(strip, b"0") {
+                strip.clear()
+            }
+        }
+        if ps.len() > 3 && !a.parse_appnd(mut e, nl[ps[3].from..ps[3].to]) {
+            return false
+        }
+        if ps.len() > 4 {
+            let chunk = nl[ps[4].from..ps[4].to].to_vec()
+            if a.complexprefixes {
+                reverse_by(a.utf8, mut chunk)
+                reverse_condition(mut chunk)
+            }
+            if strip.len() > 0 && !eq(chunk, b".") && a.redundant_condition(at, strip, chunk) {
+                assign(mut chunk, b".")
+                e.opts = e.opts | AE_REDUNDANTCOND
+            }
+            if at == 'S' {
+                reverseword(mut chunk)
+                reverse_condition(mut chunk)
+            }
+            if !a.encodeit(mut e, chunk) {
+                return false
+            }
+        }
+        if ps.len() > 5 {
+            let chunk = nl[ps[5].from..ps[5].to].to_vec()
+            if alias_m {
+                e.morph = a.dics[0].get_aliasm(atoi(chunk))
+            } else {
+                if a.complexprefixes {
+                    reverse_by(a.utf8, mut chunk)
+                }
+                chunk.push_bytes(nl[ps[5].to..nl.len()])
+                e.morph = a.store.add_text(chunk)
+            }
+        }
+        if ps.len() < 4 {
+            return false
+        }
+        e.strip = a.store.add_text(strip)
+        e.striplen = strip.len().to_u32()
+        e.line = af.linenum
+        e.headerline = headerline
+        e.xprod = xprod
+        list.push(e)
+    }
+    for e in list {
+        if at == 'P' {
+            build_tree(mut a.pfx, a.store, e)
+        } else {
+            let r = a.str(e.appnd, e.applen).to_vec()
+            r.reverse()
+            let k = e
+            k.key = a.store.add_text(r)
+            build_tree(mut a.sfx, a.store, k)
+        }
+    }
+    true
+}
+
+/// Reads the affix string and its continuation flags.
+fn AffixMgr.parse_appnd(mut a: AffixMgr, mut e: Aff, piece: [u8]) -> bool {
+    let dash = find_char(piece, '/', 0)
+    let app = (if dash == NPOS { piece } else { piece[0..dash] }).to_vec()
+    if a.ignorechars.len() > 0 && !has_no_ignored_chars(app, a.ignorechars) {
+        if a.utf8 {
+            remove_ignored_chars_utf(mut app, a.ignorechars16)
+        } else {
+            remove_ignored_chars(mut app, a.ignorechars)
+        }
+    }
+    if a.complexprefixes {
+        reverse_by(a.utf8, mut app)
+    }
+    if dash != NPOS {
+        let fl = piece[dash + 1..piece.len()]
+        if a.dics[0].aliasf.len() > 0 {
+            let v = a.dics[0].get_aliasf(atoi(fl))
+            e.cont = v.at
+            e.contlen = v.len.to_u16()
+        } else {
+            let df: Vec<u16> = []
+            a.dics[0].decode_flags(mut df, fl, true)
+            sort_flags(mut df)
+            e.cont = a.store.add_flags(df)
+            e.contlen = df.len().to_u16()
+        }
+        a.havecontclass = true
+        for i in 0..e.contlen.to_u64() {
+            a.contclasses[a.store.flags[e.cont.to_u64() + i].to_u64()] = true
+        }
+    }
+    if eq(app, b"0") {
+        app.clear()
+    }
+    e.appnd = a.store.add_text(app)
+    e.key = e.appnd
+    e.applen = app.len().to_u32()
+    true
+}
+
+fn key_of(s: Store, e: Aff) -> [u8] {
+    s.text[e.key.to_u64()..e.key.to_u64() + e.applen.to_u64()]
+}
+
+/// Indexes a new rule by flag and by key.
+fn build_tree(mut t: AffSet, s: Store, e_in: Aff) {
+    let id = t.ents.len().to_u32()
+    let e = e_in
+    let flg = (e.flag & 255).to_u64()
+    e.flgnxt = t.flag[flg]
+    t.flag[flg] = id
+    let key = key_of(s, e)
+    if key.len() == 0 {
+        e.next = t.start[0]
+        t.start[0] = id
+        t.ents.push(e)
+        return
+    }
+    t.ents.push(e)
+    let sp = key[0].to_u64()
+    if t.start[sp] == NONE {
+        t.start[sp] = id
+        return
+    }
+    let p = t.start[sp].to_u64()
+    while true {
+        if std.bytes.cmp(key, key_of(s, t.ents[p])) is .Greater {
+            if t.ents[p].nextne == NONE {
+                t.ents[p].nextne = id
+                return
+            }
+            p = t.ents[p].nextne.to_u64()
+        } else {
+            if t.ents[p].nexteq == NONE {
+                t.ents[p].nexteq = id
+                return
+            }
+            p = t.ents[p].nexteq.to_u64()
+        }
+    }
+}
+
+/// Links each search tree into a sorted list.
+fn tree_to_list(mut t: AffSet) {
+    let path: Vec<u32> = []
+    for i in 1u64..256u64 {
+        let ptr = t.start[i]
+        let nptr = NONE
+        while ptr != NONE || path.len() > 0 {
+            while ptr != NONE {
+                path.push(ptr)
+                ptr = t.ents[ptr.to_u64()].nextne
+            }
+            ptr = path.try_pop() ?? NONE
+            t.ents[ptr.to_u64()].next = nptr
+            nptr = ptr
+            ptr = t.ents[ptr.to_u64()].nexteq
+        }
+        t.start[i] = nptr
+    }
+}
+
+/// Whether `s1` is a leading subset of `s2`; a dot in `s1` matches any byte.
+@inline
+pub fn is_subset(s1: [u8], s2: [u8]) -> bool {
+    if s1.len() > s2.len() {
+        return false
+    }
+    for i in 0..s1.len() {
+        if s1[i] != s2[i] && s1[i] != '.' {
+            return false
+        }
+    }
+    true
+}
+
+/// Turns the links into "next if this one matches" and "next if it does not".
+fn order_links(mut t: AffSet, s: Store) {
+    for i in 1u64..256u64 {
+        let ptr = t.start[i]
+        // the last rule of each run, whose link is cut once all of them are set
+        let ends: Vec<u32> = []
+        let before = NONE
+        let n = NONE
+        let m = NONE
+        while ptr != NONE {
+            let at = ptr.to_u64()
+            let next = t.ents[at].next
+            let key = key_of(s, t.ents[at])
+            if before != NONE && m != NONE && std.bytes.eq(key_of(s, t.ents[before.to_u64()]), key) {
+                // the same run as for the rule before, which has the same key
+                t.ents[at].nextne = n
+                t.ents[at].nexteq = if ptr != m { next } else { NONE }
+                before = ptr
+                if ptr == m {
+                    m = NONE
+                }
+                ptr = next
+                continue
+            }
+            before = ptr
+            n = next
+            m = NONE
+            while n != NONE && is_subset(key, key_of(s, t.ents[n.to_u64()])) {
+                m = n
+                n = t.ents[n.to_u64()].next
+            }
+            t.ents[at].nextne = n
+            t.ents[at].nexteq = if m != NONE { next } else { NONE }
+            if m != NONE {
+                ends.push(m)
+            }
+            ptr = next
+        }
+        for m in ends {
+            t.ents[m.to_u64()].nextne = NONE
+        }
+    }
+}
+
+/// Fills `hops` once the links are final.
+fn make_hops(mut t: AffSet, s: Store) {
+    t.hops = Vec.with_capacity(t.ents.len())
+    for e in t.ents {
+        let key = key_of(s, e)
+        let n = key.len()
+        let mask: u64 = if n >= 8 { 18446744073709551615 } else { (1u64 << (n * 8)) - 1 }
+        t.hops.push(Hop {
+            key: first8(key), mask: mask, len: e.applen, nexteq: e.nexteq, nextne: e.nextne,
+            more: n > 8 || find_char(key, '.', 0) != NPOS, marks: e.marks,
+        })
+        if find_char(key, '.', 0) != NPOS {
+            t.hops[t.hops.len() - 1].mask = 0
+        }
+    }
+}
+
+/// The first 8 bytes of `w`, the first one lowest, with zeros past its end.
+@inline
+pub fn first8(w: [u8]) -> u64 {
+    let r: u64 = 0
+    for i in 0..std.num.min(w.len(), 8) {
+        r = r | (w[i].to_u64() << (i * 8))
+    }
+    r
+}
+
+/// The last 8 bytes of `w`, the last one lowest, with zeros past its start.
+@inline
+pub fn last8(w: [u8]) -> u64 {
+    let r: u64 = 0
+    let n = w.len()
+    for i in 0..std.num.min(n, 8) {
+        r = r | (w[n - 1 - i].to_u64() << (i * 8))
+    }
+    r
+}
+
+/// The first suffix rule from `from` on whose key ends `w`; `tail` is `last8(w)`.
+@inline
+pub fn AffixMgr.sfx_seek(a: AffixMgr, from: u32, tail: u64, w: [u8]) -> u32 {
+    let s = from
+    while s != NONE {
+        let h = a.sfx.hops[s.to_u64()]
+        if ((tail ^ h.key) & h.mask) == 0 && h.len.to_u64() <= w.len()
+            && (!h.more || key_ends(key_of(a.store, a.sfx.ents[s.to_u64()]), w))
+        {
+            return s
+        }
+        s = h.nextne
+    }
+    NONE
+}
+
+/// The first prefix rule from `from` on whose key starts `w`; `head` is `first8(w)`.
+@inline
+pub fn AffixMgr.pfx_seek(a: AffixMgr, from: u32, head: u64, w: [u8]) -> u32 {
+    let p = from
+    while p != NONE {
+        let h = a.pfx.hops[p.to_u64()]
+        if ((head ^ h.key) & h.mask) == 0 && h.len.to_u64() <= w.len()
+            && (!h.more || key_starts(key_of(a.store, a.pfx.ents[p.to_u64()]), w, 0))
+        {
+            return p
+        }
+        p = h.nextne
+    }
+    NONE
+}

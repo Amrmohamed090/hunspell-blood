@@ -1,0 +1,182 @@
+// Port of Hunspell 1.7.6 src/hunspell/hunspelltrace.cxx: the records behind `hunspell --trace`.
+// Upstream calls back once per record; here records collect in the check state until they are read.
+namespace hunspell
+
+pub struct TraceLine {
+    depth: i32
+    text: Vec<u8>
+}
+
+pub struct TraceCtx {
+    listening: bool = false
+    suppressed: i32 = 0
+    depth: i32 = 0
+    lines: Vec<TraceLine> = []
+}
+
+/// State that checks write to: upstream's "not stateless" members, scratch buffers and the trace.
+pub struct St {
+    // last matched rules, as indexes into `AffixMgr.pfx.ents` and `AffixMgr.sfx.ents`
+    pfx: u32 = 4294967295
+    sfx: u32 = 4294967295
+    // rule whose key counts for syllables, or NONE
+    pfxappnd: u32 = 4294967295
+    sfxappnd: u32 = 4294967295
+    sfxextra: bool = false
+    sfxflag: u16 = 0
+    w_pfx: Vec<u8> = []
+    w_pfx2: Vec<u8> = []
+    w_sfx: Vec<u8> = []
+    w_sfx2: Vec<u8> = []
+    // results of `second_suffix_check_morph` by its arguments
+    memo: Map<Vec<u8>, Vec<u8>>
+    // roots matched by COMPOUNDRULE patterns
+    rwords: Vec<u32>
+    // start of the running compound search and whether it ran out of time
+    cpd_start: i64 = 0
+    cpd_over: bool = false
+    // start of the last `suggest` call, which later candidate checks are timed from
+    sug_start: i64 = 0
+    tr: TraceCtx
+}
+
+pub fn St.new() -> St {
+    St { memo: Map.new(), rwords: Vec.filled(100, NONE), tr: TraceCtx {} }
+}
+
+@inline
+pub fn St.traced(s: St) -> bool {
+    s.tr.listening && s.tr.suppressed == 0
+}
+
+/// Adds a record made of `parts`.
+pub fn St.emit(mut s: St, parts: [Vec<u8>]) {
+    let t: Vec<u8> = []
+    for p in parts {
+        t.push_bytes(p)
+    }
+    s.tr.lines.push(TraceLine { depth: s.tr.depth, text: t })
+}
+
+pub fn v(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+pub fn AffixMgr.trace_flag(a: AffixMgr, f: u16) -> Vec<u8> {
+    if f == ONLYUPCASEFLAG { v("(onlyupcase)") } else { a.encode_flag(f) }
+}
+
+pub fn AffixMgr.trace_flags(a: AffixMgr, fl: [u16]) -> Vec<u8> {
+    if fl.len() == 0 {
+        return v("(none)")
+    }
+    let r: Vec<u8> = []
+    for i in 0..fl.len() {
+        if i > 0 {
+            r.push(',')
+        }
+        r.push_bytes(a.trace_flag(fl[i]))
+    }
+    r
+}
+
+/// The condition of a rule as the .aff file writes it.
+fn AffixMgr.condition_text(a: AffixMgr, e: Aff, is_sfx: bool) -> Vec<u8> {
+    if e.numconds == 0 {
+        return v(".")
+    }
+    let r = a.str(e.cond, e.condlen).to_vec()
+    if !is_sfx {
+        return r
+    }
+    reverse_condition(mut r)
+    reverseword(mut r)
+    // the negation now ends its group, so move it back to the front
+    let open = NPOS
+    for k in 0..r.len() {
+        if r[k] == '[' {
+            open = k
+        } else if r[k] == ']' && open != NPOS {
+            if k > open + 1 && r[k - 1] == '^' {
+                let m = k - 1
+                while m > open + 1 {
+                    r[m] = r[m - 1]
+                    m -= 1
+                }
+                r[open + 1] = '^'
+            }
+            open = NPOS
+        }
+    }
+    r
+}
+
+pub fn AffixMgr.trace_affix(a: AffixMgr, mut st: St, verb: str, e: Aff, is_sfx: bool) {
+    let red = if (e.opts & AE_REDUNDANTCOND) != 0 { " redundant=Y" } else { "" }
+    st.emit([
+        v(verb), v(" flag="), a.trace_flag(e.flag), v(" strip=\""), a.str(e.strip, e.striplen).to_vec(),
+        v("\" add=\""), a.str(e.appnd, e.applen).to_vec(), v("\" cont="), a.trace_flags(a.cont(e)),
+        v(" cond=\""), a.condition_text(e, is_sfx), v("\"$red at=aff:${e.line} xprod="), [e.xprod],
+        v(" hdr=aff:${e.headerline}"),
+    ])
+}
+
+pub fn AffixMgr.trace_test(
+    a: AffixMgr, mut st: St, name: str, flag: u16, place: str, have: [u16], outcome: str,
+) {
+    st.emit([
+        v("test $name flag="), a.trace_flag(flag), v(" in=$place have="), a.trace_flags(have), v(" -> $outcome"),
+    ])
+}
+
+/// The record of a root found by `lookup`.
+pub fn AffixMgr.trace_entry(a: AffixMgr, mut st: St, word: [u8], extra: str, h: u32) {
+    st.emit([
+        v("lookup \""), word.to_vec(), v("\"$extra -> entry \""), a.store.word(h).to_vec(), v("\" flags="),
+        a.trace_flags(a.store.astr(h)),
+    ])
+}
+
+fn AffixMgr.trace_circumfix(a: AffixMgr, mut st: St, p: u32, s: u32, in_prefix: bool, in_suffix: bool) {
+    let outcome = if in_prefix && in_suffix {
+        "pass, both halves carry the flag"
+    } else if !in_prefix && !in_suffix {
+        "pass, neither affix is half of a circumfix"
+    } else if in_suffix {
+        "fail, this circumfix suffix needs its prefix"
+    } else {
+        "fail, this circumfix prefix needs its suffix"
+    }
+    let pc = if p == NONE { v("(none)") } else { a.trace_flags(a.cont(a.pfx.ents[p.to_u64()])) }
+    st.emit([
+        v("test circumfix flag="), a.trace_flag(a.circumfix), v(" pfx-cont="), pc, v(" sfx-cont="),
+        a.trace_flags(a.cont(a.sfx.ents[s.to_u64()])), v(" -> $outcome"),
+    ])
+}
+
+/// Sums up an accepted analysis: the stem with the affixes applied to it.
+fn AffixMgr.trace_form(a: AffixMgr, mut st: St, surface: [u8], stem: [u8]) {
+    let t = v("form \"")
+    t.push_bytes(surface)
+    t.push_str("\" = ")
+    if st.pfx != NONE {
+        let e = a.pfx.ents[st.pfx.to_u64()]
+        t.push_str("pfx(")
+        t.push_bytes(a.encode_flag(e.flag))
+        t.push_str(":\"")
+        t.push_bytes(a.str(e.appnd, e.applen))
+        t.push_str("\") + ")
+    }
+    t.push('"')
+    t.push_bytes(stem)
+    t.push('"')
+    if st.sfx != NONE {
+        let e = a.sfx.ents[st.sfx.to_u64()]
+        t.push_str(" + sfx(")
+        t.push_bytes(a.encode_flag(e.flag))
+        t.push_str(":\"")
+        t.push_bytes(a.str(e.appnd, e.applen))
+        t.push_str("\")")
+    }
+    st.emit([t])
+}

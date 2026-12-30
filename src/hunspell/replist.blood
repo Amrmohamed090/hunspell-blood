@@ -1,0 +1,257 @@
+// Port of Hunspell 1.7.6 src/hunspell/replist.cxx: ICONV and OCONV conversion tables.
+namespace hunspell
+
+/// A nibble trie. Children are offsets from the node, 0 for none, 16 per node, as upstream lays them out.
+struct Trie {
+    nodes: Vec<u16>
+    // value start in `chars` and its length; NONE when the node ends no key
+    subs: Vec<(u32, u32)>
+    chars: Vec<u8>
+    ok: bool
+}
+
+fn Trie.new() -> Trie {
+    Trie { nodes: Vec.filled(16, 0), subs: [(NONE, 0)], chars: [], ok: true }
+}
+
+fn Trie.step(mut t: Trie, cur: u64, sym: u8) -> u64 {
+    let at = cur * 16 + sym.to_u64()
+    let rel = t.nodes[at].to_u64()
+    if rel != 0 {
+        return cur + rel
+    }
+    let fresh = t.subs.len()
+    if fresh - cur > 65535 {
+        t.ok = false
+        return 0
+    }
+    t.nodes[at] = (fresh - cur).to_u16()
+    for _i in 0..16 {
+        t.nodes.push(0)
+    }
+    t.subs.push((NONE, 0))
+    fresh
+}
+
+fn Trie.add(mut t: Trie, key: [u8], value: [u8]) {
+    if !t.ok {
+        return
+    }
+    let at = t.chars.len()
+    if value.len() > 255 || at > 16777215 {
+        t.ok = false
+        return
+    }
+    t.chars.push_bytes(value)
+    let cur: u64 = 0
+    for c in key {
+        cur = t.step(cur, c >> 4)
+        if !t.ok {
+            return
+        }
+        cur = t.step(cur, c & 15)
+        if !t.ok {
+            return
+        }
+    }
+    // upstream packs both into 32 bits with all ones for "no key"
+    t.subs[cur] = if at == 16777215 && value.len() == 255 {
+        (NONE, 0)
+    } else {
+        (at.to_u32(), value.len().to_u32())
+    }
+}
+
+/// Rewrites `src` by longest match; false when nothing was replaced.
+fn Trie.transcode(t: Trie, src: [u8], mut dst: Vec<u8>, maxlen: u64) -> bool {
+    if src.len() == 0 {
+        return false
+    }
+    dst.clear()
+    let any = false
+    let i: u64 = 0
+    while i < src.len() && dst.len() <= maxlen {
+        let cur: u64 = 0
+        let mlen: u64 = 0
+        let best: (u32, u32) = (NONE, 0)
+        let j = i
+        while j < src.len() {
+            let r1 = t.nodes[cur * 16 + (src[j] >> 4).to_u64()].to_u64()
+            if r1 == 0 {
+                break
+            }
+            cur += r1
+            let r2 = t.nodes[cur * 16 + (src[j] & 15).to_u64()].to_u64()
+            if r2 == 0 {
+                break
+            }
+            cur += r2
+            j += 1
+            if t.subs[cur].0 != NONE {
+                best = t.subs[cur]
+                mlen = j - i
+            }
+        }
+        if best.0 != NONE {
+            dst.push_bytes(t.chars[best.0.to_u64()..best.0.to_u64() + best.1.to_u64()])
+            i += mlen
+            any = true
+        } else {
+            dst.push(src[i])
+            i += 1
+        }
+    }
+    any
+}
+
+pub struct RepList {
+    dat: Vec<Rep>
+    trie: Trie
+    use_trie: bool
+}
+
+pub fn RepList.new() -> RepList {
+    RepList { dat: [], trie: Trie.new(), use_trie: true }
+}
+
+/// `strncmp(a, b, n)` for strings without NULs.
+fn ncmp(a: [u8], b: [u8], n: u64) -> std.Ordering {
+    std.bytes.cmp(a[0..std.num.min(a.len(), n)], b[0..std.num.min(b.len(), n)])
+}
+
+/// Index of a pattern no longer than `max_len` that starts `word`, or -1.
+fn RepList.find(r: RepList, word: [u8], max_len: u64) -> i64 {
+    let p1: i64 = 0
+    let p2 = r.dat.len().to_i64() - 1
+    let ret: i64 = -1
+    while p1 <= p2 {
+        let m = (p1 + p2) >> 1
+        let pat: [u8] = r.dat[m.to_u64()].pattern
+        match ncmp(word, pat, std.num.min(pat.len(), max_len)) {
+            .Less => {
+                p2 = m - 1
+            }
+            .Greater => {
+                p1 = m + 1
+            }
+            .Equal => {
+                if pat.len() <= max_len {
+                    ret = m
+                    p1 = m + 1
+                } else {
+                    p2 = m - 1
+                }
+            }
+        }
+    }
+    ret
+}
+
+fn RepList.replace(r: RepList, wordlen: u64, ind: u64, atstart: bool) -> [u8] {
+    let e = r.dat[ind]
+    let kind: u64 = if atstart { 1 } else { 0 }
+    if wordlen == e.pattern.len() {
+        kind = if atstart { 3 } else { 2 }
+    }
+    while kind > 0 && e.out[kind].len() == 0 {
+        kind = if kind == 2 && !atstart { 0 } else { kind - 1 }
+    }
+    e.out[kind]
+}
+
+pub fn RepList.add(mut r: RepList, in_pat: [u8], pat2: [u8]) {
+    if in_pat.len() == 0 || pat2.len() == 0 {
+        return
+    }
+    let kind: u64 = 0
+    let from: u64 = 0
+    let to = in_pat.len()
+    if in_pat[0] == '_' {
+        from = 1
+        kind = 1
+    }
+    if to > from && in_pat[to - 1] == '_' {
+        kind += 2
+        to -= 1
+    }
+    let pat = in_pat[from..to].to_vec()
+    strrep(mut pat, b"_", b" ")
+    let out = pat2.to_vec()
+    strrep(mut out, b"_", b" ")
+    if kind == 0 && r.use_trie {
+        r.trie.add(pat, out)
+    } else {
+        r.use_trie = false
+    }
+    let m = r.find(pat, pat.len())
+    if m >= 0 && eq(r.dat[m.to_u64()].pattern, pat) {
+        r.dat[m.to_u64()].out[kind] = out
+        return
+    }
+    let i = r.dat.len()
+    while i > 0 && std.bytes.cmp(pat, r.dat[i - 1].pattern) is .Less {
+        i -= 1
+    }
+    let e = Rep { pattern: pat }
+    e.out[kind] = out
+    r.dat.push(e)
+    let k = r.dat.len() - 1
+    while k > i {
+        r.dat.swap(k, k - 1)
+        k -= 1
+    }
+}
+
+/// Converts `word` into `dest`; false when nothing was replaced.
+pub fn RepList.conv(r: RepList, word: [u8], mut dest: Vec<u8>, maxlen: u64) -> bool {
+    if r.use_trie && r.trie.ok {
+        return r.trie.transcode(word, mut dest, maxlen)
+    }
+    dest.clear()
+    let n = word.len()
+    let change = false
+    let i: u64 = 0
+    while i < n && dest.len() <= maxlen {
+        let hit = false
+        let max_len = n - i
+        while max_len > 0 {
+            let m = r.find(word[i..n], max_len)
+            if m < 0 {
+                break
+            }
+            let l = r.replace(n - i, m.to_u64(), i == 0)
+            let plen = r.dat[m.to_u64()].pattern.len()
+            if l.len() > 0 {
+                dest.push_bytes(l)
+                i += std.num.max(plen, 1)
+                hit = true
+                break
+            }
+            if plen == 0 {
+                break
+            }
+            max_len = plen - 1
+        }
+        if hit {
+            change = true
+        } else {
+            dest.push(word[i])
+            i += 1
+        }
+    }
+    change
+}
+
+/// Whether no replacement text holds a BREAK pattern.
+pub fn RepList.clear_of_breaks(r: RepList, breaktable: Vec<Vec<u8>>) -> bool {
+    for e in r.dat {
+        for o in e.out {
+            for b in breaktable {
+                if has(o, b) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}

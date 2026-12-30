@@ -1,0 +1,299 @@
+// Port of Hunspell 1.7.6 src/tools/hzip.cxx: packs dictionaries (prefix compression, then 16-bit Huffman codes).
+namespace hunspell.tools.hzip
+
+const CODELEN: u64 = 65536
+const BUFSIZE: u64 = 65536
+const ESCAPE: u8 = 31
+const NONE: u32 = 4294967295
+
+const DESC: str = "hzip - dictionary compression utility\nUsage: hzip [-h | -P password ] [file1 file2 ..]\n  -P password  encrypted compression\n  -h           display this help and exit\n"
+
+/// A node of the code tree; leaves have no children.
+@derive(Copy)
+struct Item {
+    count: i32
+    // symbol of a leaf; CODELEN is the end of the file
+    word: u32
+    left: u32
+    right: u32
+}
+
+fn fail_with(parts: [Vec<u8>]) -> u8 needs { std.sys.Stdio } {
+    hunspell.cli.err(hunspell.cli.cat(parts))
+    1
+}
+
+/// Replaces what each line shares with the one before by short counts.
+fn prefixcompress(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let prev: Vec<u8> = Vec.filled(BUFSIZE, 0)
+    let prevlen: u64 = 0
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(std.bytes.find_byte(data, at, data.len(), '\n') + 1, std.num.min(data.len(), at + BUFSIZE - 1))
+        let buf = hunspell.cstr(data[at..end])
+        at = end
+        let i = buf.len()
+        let j: u64 = 0
+        if prevlen > 0 {
+            while j < i && buf[j] == prev[j] {
+                j += 1
+            }
+        }
+        let m: u64 = 0
+        let eol = i > 0 && buf[i - 1] == '\n'
+        let stop = i
+        let code: u8 = 0
+        if eol {
+            if j == i {
+                j -= 1
+            }
+            j = std.num.min(j, 29)
+            code = if j == 9 { 30 } else { j.to_u8() }
+            while m + j + 1 < i && m < 15 && prevlen >= m + 2 && buf[i - m - 2] == prev[prevlen - m - 2] {
+                m += 1
+            }
+            if m == 1 {
+                m = 0
+            }
+            stop = i - m - 1
+        } else {
+            j = 0
+        }
+        for k in j..stop {
+            let c = buf[k]
+            if c < 47 && c != '\t' && c != ' ' {
+                out.push(ESCAPE)
+            }
+            out.push(c)
+        }
+        if m > 0 {
+            out.push((m + 31).to_u8())
+        }
+        if eol {
+            out.push(code)
+        }
+        for k in 0..i {
+            prev[k] = buf[k]
+        }
+        prevlen = i
+    }
+    out
+}
+
+fn code2table(items: Vec<Item>, at: u32, mut table: Vec<Vec<u8>>, mut has: Vec<bool>, mut code: Vec<u8>) {
+    let t = items[at.to_u64()]
+    if t.left == NONE {
+        table[t.word.to_u64()] = code.clone()
+        has[t.word.to_u64()] = true
+        return
+    }
+    let deep = code.len()
+    code.push(1)
+    code2table(items, t.left, mut table, mut has, mut code)
+    code.truncate(deep)
+    code.push(0)
+    code2table(items, t.right, mut table, mut has, mut code)
+    code.truncate(deep)
+}
+
+/// Joins the two rarest nodes until one is left, picking ties as upstream does.
+fn build_tree(mut items: Vec<Item>) -> u32 {
+    let list: Vec<u32> = []
+    for i in 0..items.len() {
+        list.push(i.to_u32())
+    }
+    let counts: Vec<i32> = []
+    for t in items {
+        counts.push(t.count)
+    }
+    let n = list.len()
+    while n > 1 {
+        let min: u64 = 0
+        let mi2: u64 = 1
+        for i in 1..n {
+            if counts[i] < counts[min] {
+                mi2 = min
+                min = i
+            } else if counts[i] < counts[mi2] {
+                mi2 = i
+            }
+        }
+        let sum = counts[min] + counts[mi2]
+        items.push(Item { count: sum, word: 0, left: list[min], right: list[mi2] })
+        list[min] = items.len().to_u32() - 1
+        counts[min] = sum
+        for i in mi2 + 1..n {
+            list[i - 1] = list[i]
+            counts[i - 1] = counts[i]
+        }
+        n -= 1
+    }
+    list[0]
+}
+
+/// Bits on their way to the file. Old contents stay in `buf` and may end up in the last byte written, as upstream.
+struct Bits {
+    buf: Vec<u8>
+    n: u64 = 0
+}
+
+fn Bits.write(mut b: Bits, code: Vec<u8>, mut out: Vec<u8>) {
+    for c in code {
+        let at = b.n >> 3
+        let k = (b.n & 7).to_u8()
+        b.buf[at] = if k == 0 { c << 7 } else { b.buf[at] | (c << (7 - k)) }
+        b.n += 1
+        if b.n == BUFSIZE * 8 {
+            out.push_bytes(b.buf)
+            b.n = 0
+        }
+    }
+}
+
+struct Key {
+    bytes: Vec<u8>
+    at: u64 = 0
+}
+
+fn Key.next(mut k: Key) -> u8 {
+    if k.bytes.len() == 0 {
+        return 0
+    }
+    k.at += 1
+    if k.at == k.bytes.len() {
+        k.at = 0
+    }
+    k.bytes[k.at]
+}
+
+/// The packed form of `data`; an empty `key` means no encryption.
+fn pack(data: [u8], key_in: [u8]) -> Vec<u8> {
+    let text = prefixcompress(data)
+    let n = text.len()
+    let freq: Vec<i32> = Vec.filled(CODELEN, 0)
+    let i: u64 = 0
+    while i + 1 < n {
+        freq[text[i].to_u64() | (text[i + 1].to_u64() << 8)] += 1
+        i += 2
+    }
+    // the terminal symbol also carries the last odd byte
+    let term0: u8 = if n % 2 == 1 { 1 } else { 0 }
+    let term1: u8 = if n % 2 == 1 { text[n - 1] } else { 0 }
+    let items: Vec<Item> = []
+    for w in 0..CODELEN {
+        if freq[w] != 0 {
+            items.push(Item { count: freq[w], word: w.to_u32(), left: NONE, right: NONE })
+        }
+    }
+    items.push(Item { count: 1, word: CODELEN.to_u32(), left: NONE, right: NONE })
+    let records = items.len()
+    let root = build_tree(mut items)
+    let table: Vec<Vec<u8>> = []
+    for _w in 0..CODELEN + 1 {
+        table.push([])
+    }
+    let has: Vec<bool> = Vec.filled(CODELEN + 1, false)
+    let code: Vec<u8> = []
+    code2table(items, root, mut table, mut has, mut code)
+
+    let crypted = key_in.len() > 0
+    let key = Key { bytes: key_in.to_vec() }
+    let out: Vec<u8> = []
+    out.push_bytes(if crypted { b"hz1" } else { b"hz0" })
+    let lo = (records & 255).to_u8()
+    let hi = ((records >> 8) & 255).to_u8()
+    if crypted {
+        let sum: u8 = 0
+        for c in key_in {
+            sum = sum ^ c
+        }
+        out.push(sum)
+        hi = hi ^ key_in[0]
+        lo = lo ^ key.next()
+    }
+    out.push(hi)
+    out.push(lo)
+    let b = Bits { buf: Vec.filled(BUFSIZE, 0) }
+    for w in 0..CODELEN + 1 {
+        if !has[w] {
+            continue
+        }
+        let c0 = if w == CODELEN { term0 } else { (w & 255).to_u8() }
+        let c1 = if w == CODELEN { term1 } else { (w >> 8).to_u8() }
+        out.push(c0 ^ key.next())
+        out.push(c1 ^ key.next())
+        b.n = 0
+        b.write(table[w], mut out)
+        out.push((b.n & 255).to_u8() ^ key.next())
+        for k in 0..(b.n >> 3) + 1 {
+            b.buf[k] = b.buf[k] ^ key.next()
+        }
+        out.push_bytes(b.buf[0..(b.n >> 3) + 1])
+    }
+    b.n = 0
+    i = 0
+    while i + 1 < n {
+        b.write(table[text[i].to_u64() | (text[i + 1].to_u64() << 8)], mut out)
+        i += 2
+    }
+    b.write(table[CODELEN], mut out)
+    if b.n > 0 {
+        out.push_bytes(b.buf[0..std.num.min((b.n >> 3) + 1, BUFSIZE)])
+    }
+    out
+}
+
+fn write_file(path: [u8], bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let p = std.path.OsPath.from_bytes(path)
+    try {
+        let fd = std.sys.Fs.open_mode_os(p, .Truncate, 438)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = hunspell.cli.argv()
+    let key: Vec<u8> = []
+    let done = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a.len() > 0 && a[0] == '-' {
+            let c = if a.len() > 1 { a[1] } else { 0 }
+            if c == 'h' {
+                return fail_with([std.bytes.of_str(DESC)])
+            }
+            if c != 'P' {
+                return fail_with([b"hzip: no such option: ".to_vec(), a, b"\n".to_vec()])
+            }
+            if i == args.len() {
+                return fail_with([b"hzip: missing password\n".to_vec()])
+            }
+            key = args[i].clone()
+            i += 1
+            continue
+        }
+        let got = hunspell.slurp(a)
+        let data: Vec<u8> = []
+        if move got is .Some(d) {
+            data = d
+        } else {
+            return fail_with([b"hzip: ".to_vec(), a, b": Permission denied\n".to_vec()])
+        }
+        let to = hunspell.cli.cat([a, b".hz".to_vec()])
+        if !write_file(to, pack(data, key)) {
+            return fail_with([b"hzip: ".to_vec(), to, b": Permission denied\n".to_vec()])
+        }
+        done = true
+    }
+    if !done {
+        return fail_with([b"hzip: need a filename parameter\n".to_vec()])
+    }
+    0
+}

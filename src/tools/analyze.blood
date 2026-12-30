@@ -1,0 +1,68 @@
+// Port of Hunspell 1.7.6 src/tools/analyze.cxx: morphological analysis and generation of a word list.
+namespace hunspell.tools.analyze
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = hunspell.cli.argv()
+    if args.len() < 2 {
+        hunspell.cli.err(b"correct syntax is:\nanalyze affix_file dictionary_file file_of_words_to_check\n")
+        hunspell.cli.err(b"use two words per line for morphological generation\n")
+        return 1
+    }
+    let last: Vec<u8> = []
+    if args.len() > 2 {
+        last = args[2].clone()
+    }
+    let opened = hunspell.cli.Lines.of_file(last)
+    let words = hunspell.cli.Lines.of_stdin()
+    if move opened is .Some(l) {
+        words = l
+    } else {
+        hunspell.cli.err(b"Error - could not open file to check\n")
+        return 1
+    }
+    let h = hunspell.Hunspell.new(args[0], args[1], b"")
+    let out = hunspell.cli.Out {}
+    let raw: Vec<u8> = []
+    while words.fgets(100, mut raw) {
+        let end = std.num.min(hunspell.find_char(hunspell.cstr(raw), '\n', 0), hunspell.cstr(raw).len())
+        let line = raw[0..end]
+        if end == 0 {
+            continue
+        }
+        let sp = hunspell.find_char(line, ' ', 0)
+        if sp != hunspell.NPOS {
+            let w = line[0..sp]
+            let model = line[sp + 1..end]
+            let head = hunspell.cli.cat([b"generate(".to_vec(), w.to_vec(), b", ".to_vec(), model.to_vec(), b") = ".to_vec()])
+            let r = h.generate(w, model)
+            put_all(mut out, head, r)
+            if r.len() == 0 {
+                out.put(head)
+                out.put(b"NO DATA\n")
+            }
+            continue
+        }
+        let good = h.spell(line)
+        out.put(b"> ")
+        out.put(line)
+        out.put(b"\n")
+        if good {
+            let r = h.analyze(line)
+            put_all(mut out, hunspell.cli.cat([b"analyze(".to_vec(), line.to_vec(), b") = ".to_vec()]), r)
+            r = h.stem(line)
+            put_all(mut out, hunspell.cli.cat([b"stem(".to_vec(), line.to_vec(), b") = ".to_vec()]), r)
+        } else {
+            out.put(b"Unknown word.\n")
+        }
+    }
+    out.flush()
+    0
+}
+
+fn put_all(mut out: hunspell.cli.Out, head: [u8], list: Vec<Vec<u8>>) needs { std.sys.Stdio } {
+    for r in list {
+        out.put(head)
+        out.put(hunspell.cstr(r))
+        out.put(b"\n")
+    }
+}

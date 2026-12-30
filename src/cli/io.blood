@@ -1,0 +1,170 @@
+// Line input and buffered output of the command line programs.
+namespace hunspell.cli
+
+/// Ends the program with this status.
+pub struct Exit {
+    code: u8
+}
+
+/// Standard output, written when the buffer is large, before standard input waits, and at the end.
+pub struct Out {
+    buf: Vec<u8> = []
+}
+
+const OUT_MAX: u64 = 65536
+
+pub fn Out.flush(mut o: Out) needs { std.sys.Stdio } {
+    if o.buf.len() > 0 {
+        std.sys.Stdio.write_out(o.buf) catch {
+            _ => ()
+        }
+        o.buf.clear()
+    }
+}
+
+@inline
+pub fn Out.put(mut o: Out, s: [u8]) needs { std.sys.Stdio } {
+    o.buf.push_bytes(s)
+    if o.buf.len() > OUT_MAX {
+        o.flush()
+    }
+}
+
+/// Input by lines, from a file read whole or from standard input as it arrives.
+pub struct Lines {
+    data: Vec<u8> = []
+    pos: u64 = 0
+    stdin: bool = false
+}
+
+pub fn Lines.of_stdin() -> Lines {
+    Lines { stdin: true }
+}
+
+/// The lines of a file; `.None` when it cannot be opened.
+pub fn Lines.of_file(path: [u8]) -> Option<Lines> needs { std.sys.Fs } {
+    let got = hunspell.slurp(path)
+    if move got is .Some(d) {
+        return .Some(Lines { data: d })
+    }
+    .None
+}
+
+/// Reads more input: false at its end. `o` is flushed first, so a reader on the other side sees its answers.
+fn Lines.more(mut l: Lines, mut o: Out) -> bool needs { std.sys.Stdio } {
+    if !l.stdin {
+        return false
+    }
+    if l.pos > 0 {
+        let rest = l.data[l.pos..l.data.len()].to_vec()
+        l.data = rest
+        l.pos = 0
+    }
+    o.flush()
+    let chunk = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in(mut chunk) catch {
+        _ => 0
+    }
+    l.data.push_bytes(chunk)
+    n > 0
+}
+
+/// The next line without its newline into `line`; false at the end of the input.
+pub fn Lines.next(mut l: Lines, mut o: Out, mut line: Vec<u8>) -> bool needs { std.sys.Stdio } {
+    let from = l.pos
+    while true {
+        let n = l.data.len()
+        let end = std.bytes.find_byte(l.data, from, n, '\n')
+        if end < n {
+            line.clear()
+            line.push_bytes(l.data[l.pos..end])
+            l.pos = end + 1
+            return true
+        }
+        let seen = n - l.pos
+        if !l.more(mut o) {
+            line.clear()
+            line.push_bytes(l.data[l.pos..l.data.len()])
+            l.pos = l.data.len()
+            return line.len() > 0
+        }
+        from = l.pos + seen
+    }
+    false
+}
+
+/// `fgets`: the next line with its newline, or `size - 1` bytes of a longer one.
+pub fn Lines.fgets(mut l: Lines, size: u64, mut line: Vec<u8>) -> bool {
+    let n = l.data.len()
+    if l.pos >= n {
+        return false
+    }
+    let end = std.bytes.find_byte(l.data, l.pos, n, '\n')
+    end = std.num.min(std.num.min(end + 1, n), l.pos + size - 1)
+    line.clear()
+    line.push_bytes(l.data[l.pos..end])
+    l.pos = end
+    true
+}
+
+/// Whether a file can be opened to read.
+pub fn exist(path: [u8]) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return false
+    }
+    let p = std.path.OsPath.from_bytes(path)
+    let r = try std.sys.Fs.open_mode_os(p, .Read, 0)
+    match move r {
+        .Ok(fd) => {
+            std.sys.Fs.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Adds `text` to the end of a file, creating it when it is missing; false when that fails.
+fn append_file(path: [u8], text: [u8]) -> bool needs { std.sys.Fs } {
+    let p = std.path.OsPath.from_bytes(path)
+    try {
+        let fd = std.sys.Fs.open_mode_os(p, .Append, 438)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn err(s: [u8]) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(s) catch {
+        _ => ()
+    }
+}
+
+pub fn of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+pub fn cat(parts: [Vec<u8>]) -> Vec<u8> {
+    let r: Vec<u8> = []
+    for p in parts {
+        r.push_bytes(p)
+    }
+    r
+}
+
+pub fn num(n: u64) -> Vec<u8> {
+    of("$n")
+}
+
+/// The arguments of the program, without its name.
+pub fn argv() -> Vec<Vec<u8>> needs { std.sys.Env } {
+    let args: Vec<Vec<u8>> = []
+    for a in std.os.args_bytes() {
+        let v: Vec<u8> = []
+        v.push_bytes(a)
+        args.push(v)
+    }
+    args
+}

@@ -1,0 +1,43 @@
+// Port of Hunspell 1.7.6 src/tools/example.cxx: a small client of the library.
+namespace hunspell.tools.example
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = hunspell.cli.argv()
+    let n = args.len()
+    if n < 3 {
+        hunspell.cli.err(b"example (now it works with more dictionary files):\n")
+        hunspell.cli.err(b"example affix_file dictionary_file(s) file_of_words_to_check\n")
+        return 1
+    }
+    let opened = hunspell.cli.Lines.of_file(args[n - 1])
+    let words = hunspell.cli.Lines.of_stdin()
+    if move opened is .Some(l) {
+        words = l
+    } else {
+        hunspell.cli.err(b"Error - could not open file of words to check\n")
+        return 1
+    }
+    let h = hunspell.Hunspell.new(args[0], args[1], b"")
+    for k in 2..n - 1 {
+        h.add_dic(args[k], b"")
+    }
+    let out = hunspell.cli.Out {}
+    let line: Vec<u8> = []
+    while words.next(mut out, mut line) {
+        out.put(b"\"")
+        out.put(hunspell.cstr(line))
+        if h.spell_untimed(line) {
+            out.put(b"\" is okay\n\n")
+        } else {
+            out.put(b"\" is incorrect!\n   suggestions:\n")
+            for s in h.suggest(line) {
+                out.put(b"    ...\"")
+                out.put(hunspell.cstr(s))
+                out.put(b"\"\n")
+            }
+            out.put(b"\n")
+        }
+    }
+    out.flush()
+    0
+}

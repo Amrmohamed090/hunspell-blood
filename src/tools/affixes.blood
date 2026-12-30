@@ -1,0 +1,333 @@
+// The affix rules that munch and unmunch share (Hunspell 1.7.6 src/tools/munch.cxx and unmunch.cxx).
+// Both read a simplified .aff: single byte flags and conditions over bytes.
+namespace hunspell.tools
+
+pub const MAX_LN_LEN: u64 = 200
+
+pub struct Rule {
+    appnd: Vec<u8> = []
+    strip: Vec<u8> = []
+    numconds: u64 = 0
+    // for each byte, the condition positions it fits; signed, so bit 7 stands for all later positions
+    conds: Vec<i8>
+}
+
+/// The rules of one flag.
+pub struct Table {
+    achar: u8 = 0
+    cross: bool = false
+    rules: Vec<Rule> = []
+}
+
+pub struct Affixes {
+    pfx: Vec<Table> = []
+    sfx: Vec<Table> = []
+    fullstrip: bool = false
+    // unmunch reads a little differently and checks what it strips
+    unmunch: bool
+}
+
+pub struct DWord {
+    word: Vec<u8>
+    pallow: bool = false
+}
+
+/// Cuts the line end; munch cuts the last character whatever it is.
+pub fn Affixes.chomp(a: Affixes, mut s: Vec<u8>) {
+    let k = hunspell.cstr(s).len()
+    s.truncate(k)
+    if k > 0 && (!a.unmunch || s[k - 1] == '\n') {
+        s.truncate(k - 1)
+    }
+    if k > 1 && s[k - 2] == '\r' {
+        s.truncate(k - 2)
+    }
+}
+
+/// The parts of a line between single spaces, without empty ones.
+fn pieces(line: [u8]) -> Vec<Vec<u8>> {
+    let r: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while from < line.len() {
+        let end = std.bytes.find_byte(line, from, line.len(), ' ')
+        if end > from {
+            r.push(line[from..end].to_vec())
+        }
+        from = end + 1
+    }
+    r
+}
+
+fn log(parts: [Vec<u8>]) needs { std.sys.Stdio } {
+    hunspell.cli.err(hunspell.cli.cat(parts))
+}
+
+fn t(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+/// Sets the condition bits of the pattern `cs`.
+fn Rule.encode(mut r: Rule, cs: [u8]) {
+    r.numconds = 0
+    for k in 0..256 {
+        r.conds[k] = 0
+    }
+    if hunspell.eq(cs, b".") {
+        return
+    }
+    let neg = false
+    let grp = false
+    let n: u64 = 0
+    let members: Vec<u8> = []
+    for c in cs {
+        let plain = true
+        let close = false
+        if c == '[' {
+            grp = true
+            plain = false
+        } else if grp && c == '^' {
+            neg = true
+            plain = false
+        } else if c == ']' {
+            close = true
+            plain = false
+        } else if grp {
+            members.push(c)
+            plain = false
+        }
+        if !plain && !close {
+            continue
+        }
+        // later positions than 7 do not fit in a byte and are lost
+        let bit: i8 = if n < 7 { (1i32 << n.to_i32()).to_i8() } else if n == 7 { -128 } else { 0 }
+        if grp {
+            for k in 0..256 {
+                let listed = hunspell.find_char(members, k.to_u8(), 0) != hunspell.NPOS
+                if listed != neg {
+                    r.conds[k] = r.conds[k] | bit
+                } else if neg {
+                    r.conds[k] = r.conds[k] & ~bit
+                }
+            }
+            neg = false
+            grp = false
+            members.clear()
+        } else if c == '.' {
+            for k in 0..256 {
+                r.conds[k] = r.conds[k] | bit
+            }
+        } else {
+            // a lone `]` sets the bit of the NUL byte
+            let k: u64 = if close { 0 } else { c.to_u64() }
+            r.conds[k] = r.conds[k] | bit
+        }
+        n += 1
+    }
+    r.numconds = n
+}
+
+@inline
+fn Rule.fits(r: Rule, c: u8, cond: u64) -> bool {
+    let bits = r.conds[c.to_u64()]
+    if cond >= 7 { bits < 0 } else { (bits & (1i32 << cond.to_i32()).to_i8()) != 0 }
+}
+
+/// Whether the conditions fit the start of `w`.
+pub fn Rule.fits_start(r: Rule, w: [u8]) -> bool {
+    let i: u64 = 0
+    while i < r.numconds {
+        if !r.fits(w[i], i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Whether the conditions fit the end of `w`.
+pub fn Rule.fits_end(r: Rule, w: [u8]) -> bool {
+    let from = w.len() - r.numconds
+    let i = r.numconds
+    while i > 0 {
+        i -= 1
+        if !r.fits(w[from + i], i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads one rule line.
+fn Affixes.rule(a: Affixes, line: [u8]) -> Rule needs { std.sys.Stdio } {
+    let r = Rule { conds: Vec.filled(256, 0) }
+    let ps = pieces(line)
+    let i: u64 = 0
+    let has_strip = false
+    for p in ps {
+        if i == 2 {
+            r.strip = if hunspell.eq(p, b"0") { [] } else { p.clone() }
+            has_strip = true
+        } else if i == 3 {
+            r.appnd = if hunspell.eq(p, b"0") { [] } else { p.clone() }
+            if a.unmunch && hunspell.find_char(r.appnd, '/', 0) != hunspell.NPOS {
+                r.appnd.push('|')
+            }
+        } else if i == 4 {
+            r.encode(p)
+            let al = r.appnd.len()
+            let sl = r.strip.len()
+            log([t("   affix: "), r.appnd.clone(), t(" $al, strip: "), r.strip.clone(), t(" $sl\n")])
+        }
+        i += 1
+    }
+    let _ = has_strip
+    r
+}
+
+/// Reads the PFX and SFX tables of an affix file; false when it ends inside one.
+pub fn Affixes.parse(mut a: Affixes, mut f: hunspell.cli.Lines) -> bool needs { std.sys.Stdio } {
+    let limit: u64 = if a.unmunch { 256 } else { 2048 }
+    let line: Vec<u8> = []
+    while f.fgets(MAX_LN_LEN, mut line) {
+        a.chomp(mut line)
+        log([t("parsing line: "), line.clone(), t("\n")])
+        if a.unmunch && hunspell.starts(line, b"FULLSTRIP") {
+            a.fullstrip = true
+        }
+        let is_pfx = hunspell.starts(line, b"PFX")
+        if !is_pfx && !hunspell.starts(line, b"SFX") {
+            continue
+        }
+        let head = Table {}
+        let n: i32 = 0
+        let ps = pieces(line)
+        if ps.len() > 1 {
+            head.achar = ps[1][0]
+        }
+        if ps.len() > 2 {
+            head.cross = ps[2][0] == 'Y'
+        }
+        if ps.len() > 3 {
+            n = hunspell.atoi(ps[3])
+            if n <= 0 {
+                log([t("Error: too many entries: $n\n")])
+                n = 0
+            } else {
+                log([t("parsing "), [head.achar], t(" entries $n\n")])
+            }
+        }
+        for _j in 0..n {
+            if !f.fgets(MAX_LN_LEN, mut line) {
+                return false
+            }
+            a.chomp(mut line)
+            head.rules.push(a.rule(line))
+        }
+        if a.unmunch && n == 0 {
+            continue
+        }
+        let at = if is_pfx { a.pfx.len() } else { a.sfx.len() }
+        let what = if is_pfx { "ptable" } else { "stable" }
+        if at >= limit {
+            log([t(if is_pfx { "prefix buffer ptable is full\n" } else { "suffix buffer stable is full\n" })])
+            continue
+        }
+        if a.unmunch {
+            log([t("$what $at num is $n flag "), [head.achar], t("\n")])
+        } else {
+            log([t("$what $at num is $n\n")])
+        }
+        if is_pfx {
+            a.pfx.push(head)
+        } else {
+            a.sfx.push(head)
+        }
+    }
+    true
+}
+
+fn Affixes.may_strip(a: Affixes, len: u64, r: Rule) -> bool {
+    let k = r.strip.len()
+    (len > k || (a.fullstrip && len == k)) && len >= r.numconds
+}
+
+fn Affixes.pfx_add(a: Affixes, word: [u8], tab: Table, limit: u64, mut list: Vec<DWord>) {
+    for r in tab.rules {
+        if !a.may_strip(word.len(), r) || (a.unmunch && !hunspell.starts(word, r.strip)) || !r.fits_start(word) {
+            continue
+        }
+        if list.len() < limit {
+            let w = r.appnd.clone()
+            w.push_bytes(word[r.strip.len()..word.len()])
+            list.push(DWord { word: w })
+        }
+    }
+}
+
+fn Affixes.sfx_add(a: Affixes, word: [u8], tab: Table, limit: u64, mut list: Vec<DWord>) {
+    let n = word.len()
+    for r in tab.rules {
+        if !a.may_strip(n, r) || (a.unmunch && !hunspell.eq(word[n - r.strip.len()..n], r.strip)) || !r.fits_end(word) {
+            continue
+        }
+        if list.len() < limit {
+            let w = word[0..n - r.strip.len()].to_vec()
+            w.push_bytes(r.appnd)
+            list.push(DWord { word: w, pallow: tab.cross })
+        }
+    }
+}
+
+@inline
+fn has_flag(flags: [u8], c: u8) -> bool {
+    c == 0 || hunspell.find_char(flags, c, 0) != hunspell.NPOS
+}
+
+/// Appends every form of `word` that `flags` allow to `list`, whose first entry is the word itself.
+pub fn Affixes.expand(a: Affixes, word: [u8], flags: [u8], limit: u64, mut list: Vec<DWord>) {
+    for tab in a.sfx {
+        if has_flag(flags, tab.achar) {
+            a.sfx_add(word, tab, limit, mut list)
+        }
+    }
+    let nh = list.len()
+    for j in 1..nh {
+        if list[j].pallow {
+            let w = list[j].word.clone()
+            for tab in a.pfx {
+                if tab.cross && has_flag(flags, tab.achar) {
+                    a.pfx_add(w, tab, limit, mut list)
+                }
+            }
+        }
+    }
+    for tab in a.pfx {
+        if has_flag(flags, tab.achar) {
+            a.pfx_add(word, tab, limit, mut list)
+        }
+    }
+}
+
+/// Opens a file the user named, or explains and ends the program.
+pub fn open_or_fail(path: [u8], what: str) -> hunspell.cli.Lines needs { std.sys.Fs, std.sys.Stdio } fails { hunspell.cli.Exit } {
+    let got = hunspell.cli.Lines.of_file(path)
+    if move got is .Some(l) {
+        return l
+    }
+    log([t("Error - could not open $what file\n")])
+    fail hunspell.cli.Exit { code: 1 }
+}
+
+/// Reads the affix file and reports how many tables it has.
+pub fn load_affixes(path: [u8], unmunch: bool) -> Affixes needs { std.sys.Fs, std.sys.Stdio } fails { hunspell.cli.Exit } {
+    let f = open_or_fail(path, "affix description")?
+    let a = Affixes { unmunch: unmunch }
+    if !a.parse(mut f) {
+        log([t("Error - in affix file loading\n")])
+        fail hunspell.cli.Exit { code: 1 }
+    }
+    let p = a.pfx.len()
+    let s = a.sfx.len()
+    log([t("parsed in $p prefixes and $s suffixes\n")])
+    a
+}

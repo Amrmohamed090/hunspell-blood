@@ -1,0 +1,167 @@
+// The API tests of Hunspell 1.7.6 (tests/gh616, gh1032, gh1055, gh1058 and gh1155 .cxx).
+// Usage: apitest NAME PATH, with the PATH that upstream's test scripts pass.
+namespace hunspell.tools.apitest
+
+struct Checks {
+    failures: i32 = 0
+}
+
+fn Checks.expect(mut c: Checks, ok: bool, label: str) needs { std.sys.Stdio } {
+    if !ok {
+        std.sys.Stdio.eprintln("FAIL: $label")
+        c.failures += 1
+    }
+}
+
+fn b(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+fn open(base: str) -> hunspell.Hunspell needs { std.sys.Fs, std.sys.Stdio } {
+    hunspell.Hunspell.new(b("$base.aff"), b("$base.dic"), b"")
+}
+
+fn gh1032(base: str, mut c: Checks) needs { std.sys.Fs, std.sys.Stdio } {
+    let h = open(base)
+    c.expect(h.spell(b"test"), "'test' is in the dictionary")
+    c.expect(h.spell(b"tests"), "'tests' is in the dictionary")
+    h.add_with_affix(b"x", b"test")
+    c.expect(h.spell(b"x"), "'x' after add_with_affix")
+    c.expect(h.spell(b"xs"), "'xs' after add_with_affix")
+    h.remove(b"test")
+    c.expect(h.spell(b"x"), "'x' after removing 'test'")
+    let _ = h.remove(b"x")
+}
+
+fn gh1055_run(dir: str, fixture: str, root: str, stem: str, data: str, mut c: Checks) needs { std.sys.Fs, std.sys.Stdio } {
+    let h = open("$dir/$fixture")
+    let words = [root.clone(), "met$root", "tekmet$root", "${root}_test_"]
+    let alias = fixture == "alias3"
+    let field = "st:$stem"
+    let one = if alias { "affix_2/ " } else { "dp:met " }
+    let two = if alias { "affix_1/ affix_2/ " } else { "dp:tek dp:met " }
+    let last = if alias { " /suffix_1" } else { " is:test" }
+    let expected = ["$data $field", "$one$field $data", "$two$field $data", "$data $field$last"]
+    let cafe = root == "café"
+    for i in 0..4 {
+        let want = expected[i].clone()
+        if cafe {
+            // stem metadata of the entry keeps its place
+            let head = if i == 1 { "dp:met " } else if i == 2 { "dp:tek dp:met " } else { "" }
+            let tail = if i == 3 { " is:test" } else { "" }
+            want = "$head$field $data$tail"
+        }
+        let w = b(words[i])
+        let an = h.analyze(w)
+        let stems = h.stem(w)
+        let again = h.stem_of(an)
+        let ok = h.spell(w) && an.len() == 1 && hunspell.eq(trim(an[0]), b(want)) && stems.len() == 1 &&
+            hunspell.eq(stems[0], b(stem)) && again.len() == 1 && hunspell.eq(again[0], b(stem))
+        c.expect(ok, "$fixture ${words[i]}: wanted '$want', stem '$stem'")
+    }
+    c.expect(!h.spell(b("${root}_invalid_")), "$fixture ${root}_invalid_")
+}
+
+fn trim(s: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && s[from] == ' ' {
+        from += 1
+    }
+    while to > from && s[to - 1] == ' ' {
+        to -= 1
+    }
+    s[from..to].to_vec()
+}
+
+fn gh1058(base: str, mut c: Checks) needs { std.sys.Fs, std.sys.Stdio } {
+    let h = open(base)
+    c.expect(h.spell(b"banana"), "'banana' is in the dictionary")
+    for s in h.suggest(b"banana") {
+        c.expect(!hunspell.eq(s, b"banana"), "suggest returned the input word")
+    }
+}
+
+fn gh1155(base: str, mut c: Checks) needs { std.sys.Fs, std.sys.Stdio } {
+    let h = open(base)
+    let steps = [
+        ("", "afterward", true), ("", "afterwards", true), ("-afterwards", "afterwards", false), ("", "afterward", true),
+        ("-afterwards", "afterwards", false), ("+afterwards", "afterwards", true), ("", "afterward", true),
+        ("-facade", "facade", false), ("+facade", "facade", true), ("", "cafés", true), ("-cafés", "cafés", false),
+        ("", "café", true), ("+cafés", "cafés", true)
+    ]
+    for (change, word, want) in steps {
+        let ch = b(change)
+        if ch.len() > 0 && ch[0] == '-' {
+            h.remove(ch[1..ch.len()])
+        } else if ch.len() > 0 {
+            h.add(ch[1..ch.len()])
+        }
+        c.expect(h.spell(b(word)) == want, "spell($word) should be $want after '$change'")
+    }
+}
+
+fn gh616(base: str, mut c: Checks) needs { std.sys.Fs, std.sys.Stdio } {
+    for word in ["foo’bar", "foo'bar", "plain", "xfoo"] {
+        for method in 0..3 {
+            let h = open(base)
+            let raw = b(word)
+            let converted = h.input_conv(raw)
+            c.expect(!h.spell(raw), "initially absent: $word")
+            let bad = if method == 0 {
+                h.add(raw)
+            } else if method == 1 {
+                h.add_with_affix(raw, b"seed")
+            } else {
+                h.add_with_flags(raw, b"S", b"")
+            }
+            c.expect(!bad, "add returns success: $word")
+            c.expect(h.spell(raw), "added raw: $word")
+            // x -> y -> z is applied only once
+            c.expect(h.spell(converted) == (word != "xfoo"), "converted form: $word")
+            if method != 0 {
+                c.expect(h.spell(b("${word}s")), "inherited suffix: $word")
+            }
+            c.expect(!h.remove(raw), "remove returns success: $word")
+            c.expect(!h.spell(raw), "removed: $word")
+            c.expect(!h.add(raw) && h.spell(raw), "added again: $word")
+        }
+    }
+    for example in ["seed’root", "seed'root", "xseed"] {
+        let h = open(base)
+        c.expect(!h.add_with_affix(b("new’word"), b(example)), "example: $example")
+        c.expect(h.spell(b("new’word")) && h.spell(b("new'words")), "example suffix: $example")
+    }
+    for word in ["seed’root", "seed'root", "seed", "xseeds"] {
+        let h = open(base)
+        c.expect(h.spell(b(word)), "dictionary control: $word")
+        c.expect(!h.remove(b(word)) && !h.spell(b(word)), "dictionary removal: $word")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let c = Checks {}
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: apitest NAME PATH")
+        return 1
+    }
+    let p = args[1].clone()
+    if args[0] == "gh616" {
+        gh616(p, mut c)
+    } else if args[0] == "gh1032" {
+        gh1032(p, mut c)
+    } else if args[0] == "gh1055" {
+        gh1055_run(p, "alias3", "ouro", "ouro", "[stem_1]", mut c)
+        gh1055_run(p, "gh1055", "élan", "élan", "po:noun xx:étiquette", mut c)
+        gh1055_run(p, "gh1055", "café", "boisson", "po:noun xx:étiquette", mut c)
+    } else if args[0] == "gh1058" {
+        gh1058(p, mut c)
+    } else if args[0] == "gh1155" {
+        gh1155(p, mut c)
+    } else {
+        std.sys.Stdio.eprintln("unknown test")
+        return 1
+    }
+    if c.failures > 0 { 1 } else { 0 }
+}

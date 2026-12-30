@@ -1,0 +1,194 @@
+// The C library calls Hunspell makes: character set conversion, locale, translations, directory order.
+namespace hunspell.cli
+
+pub extern service LibC {
+    fn setlocale(category: i32, @ptr name: [u8]) -> u64 = "setlocale"
+    fn nl_langinfo(item: i32) -> u64 = "nl_langinfo"
+    fn gettext(@ptr id: [u8]) -> u64 = "gettext"
+    fn textdomain(@ptr name: [u8]) -> u64 = "textdomain"
+    fn strlen(s: u64) -> u64 = "strlen"
+    fn malloc(n: u64) -> u64 = "malloc"
+    fn free(p: u64) = "free"
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+    fn copy_in(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy"
+    fn iconv_open(@ptr to: [u8], @ptr from: [u8]) -> i64 = "iconv_open"
+    fn iconv(cd: i64, mut inp: u64, mut inleft: u64, mut outp: u64, mut outleft: u64) -> i64 = "iconv"
+    fn iconv_close(cd: i64) -> i32 = "iconv_close"
+    fn opendir(@ptr path: [u8]) -> u64 = "opendir"
+    fn readdir(dir: u64) -> u64 = "readdir"
+    fn closedir(dir: u64) -> i32 = "closedir"
+    fn mkdtemp(@ptr mut template: [u8]) -> u64 = "mkdtemp"
+    fn system(@ptr command: [u8]) -> i32 = "system"
+    fn perror(@ptr what: [u8]) = "perror"
+}
+
+const LC_ALL: i32 = 6
+const CODESET: i32 = 14
+/// Offset of `d_name` in glibc's 64-bit `struct dirent`.
+const D_NAME: u64 = 19
+
+/// `s` with the NUL that C needs at its end.
+fn z(s: [u8]) -> Vec<u8> {
+    let t: Vec<u8> = Vec.with_capacity(s.len() + 1)
+    t.push_bytes(s)
+    t.push(0)
+    t
+}
+
+/// Copies the C string at `p`.
+fn from_c(p: u64) -> Vec<u8> needs { LibC } {
+    let n = LibC.strlen(p)
+    let v: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 {
+        LibC.copy_out(mut v, p, n)
+    }
+    v
+}
+
+/// Takes the locale from the environment: its character encoding.
+fn start_locale() -> Vec<u8> needs { LibC } {
+    let empty = z(b"")
+    LibC.setlocale(LC_ALL, empty)
+    let dom = z(b"hunspell")
+    LibC.textdomain(dom)
+    from_c(LibC.nl_langinfo(CODESET))
+}
+
+/// The translation of `id` in the current locale, or `id` itself.
+fn tr(id: str) -> Vec<u8> needs { LibC } {
+    let k = z(std.bytes.of_str(id))
+    let t = from_c(LibC.gettext(k))
+    // without a translation the answer is `k` itself, so it has to outlive the copy
+    keep(k)
+    t
+}
+
+fn keep(_v: Vec<u8>) {}
+
+/// Replaces the printf conversions of `f` by `args`, in order.
+fn fmt(f: [u8], args: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < f.len() {
+        if f[i] == '%' && i + 1 < f.len() {
+            i += 1
+            while i + 1 < f.len() && f[i] == 'z' {
+                i += 1
+            }
+            if f[i] == '%' {
+                out.push('%')
+            } else if k < args.len() {
+                out.push_bytes(args[k])
+                k += 1
+            }
+        } else {
+            out.push(f[i])
+        }
+        i += 1
+    }
+    out
+}
+
+/// An open converter and the C memory it reads and writes.
+struct Iconv {
+    // the names, as `from` NUL `to`
+    key: Vec<u8>
+    cd: i64
+    inbuf: u64
+    outbuf: u64
+    cap: u64
+}
+
+pub struct Converters {
+    open: Vec<Iconv> = []
+}
+
+fn fix_encoding_name(e: [u8]) -> [u8] {
+    if hunspell.eq(e, b"TIS620-2533") { b"TIS620" } else { e }
+}
+
+/// Index of the converter between two encodings, or -1 when there is none.
+fn Converters.find(mut c: Converters, from: [u8], to: [u8]) -> i64 needs { LibC } {
+    let key = z(from)
+    key.push_bytes(to)
+    let i: u64 = 0
+    while i < c.open.len() {
+        if hunspell.eq(c.open[i].key, key) {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    let zt = z(fix_encoding_name(to))
+    let zf = z(fix_encoding_name(from))
+    let cd = LibC.iconv_open(zt, zf)
+    if cd == -1 {
+        return -1
+    }
+    c.open.push(Iconv { key: key, cd: cd, inbuf: 0, outbuf: 0, cap: 0 })
+    i.to_i64()
+}
+
+/// Converts `s` as far as possible: the output, and whether all of it was valid.
+fn Converters.run(mut c: Converters, at: u64, s: [u8]) -> (Vec<u8>, bool) needs { LibC } {
+    let n = s.len()
+    if c.open[at].cap < n {
+        LibC.free(c.open[at].inbuf)
+        LibC.free(c.open[at].outbuf)
+        let cap = n + 256
+        c.open[at].inbuf = LibC.malloc(cap)
+        // no character grows beyond six bytes; the rest is room for shift sequences
+        c.open[at].outbuf = LibC.malloc(cap * 6 + 64)
+        c.open[at].cap = cap
+    }
+    LibC.copy_in(c.open[at].inbuf, s, n)
+    let inp = c.open[at].inbuf
+    let left = n
+    let outp = c.open[at].outbuf
+    let room = c.open[at].cap * 6 + 64
+    let whole = room
+    let ok = LibC.iconv(c.open[at].cd, mut inp, mut left, mut outp, mut room) != -1
+    let got = whole - room
+    let v: Vec<u8> = Vec.filled(got, 0)
+    if got > 0 {
+        LibC.copy_out(mut v, c.open[at].outbuf, got)
+    }
+    if !ok {
+        // drop what the failed call left behind
+        let z1: u64 = 0
+        let z2: u64 = 0
+        let z3: u64 = 0
+        let z4: u64 = 0
+        reset(c.open[at].cd, mut z1, mut z2, mut z3, mut z4)
+    }
+    (v, ok)
+}
+
+fn reset(cd: i64, mut a: u64, mut b: u64, mut c: u64, mut d: u64) needs { LibC } {
+    let _ = LibC.iconv(cd, mut a, mut b, mut c, mut d)
+}
+
+/// The names in a directory in the order the system gives them; `.None` when it cannot be opened.
+fn read_dir(path: [u8]) -> Option<Vec<Vec<u8>>> needs { LibC } {
+    let p = z(path)
+    let d = LibC.opendir(p)
+    if d == 0 {
+        return .None
+    }
+    let names: Vec<Vec<u8>> = []
+    while true {
+        let e = LibC.readdir(d)
+        if e == 0 {
+            break
+        }
+        names.push(from_c(e + D_NAME))
+    }
+    LibC.closedir(d)
+    .Some(names)
+}
+
+/// Runs a shell command: its wait status.
+fn system(cmd: [u8]) -> i32 needs { LibC } {
+    let c = z(cmd)
+    LibC.system(c)
+}

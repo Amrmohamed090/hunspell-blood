@@ -1,0 +1,777 @@
+// Port of Hunspell 1.7.6 src/parsers: splits text, LaTeX, man, XML, HTML and ODF input into words.
+namespace hunspell.parsers
+
+const MAXPREVLINE: u64 = 4
+const NONE: u64 = 18446744073709551615
+const APOS_ENTITY: [u8; 6] = b"&apos;"
+const APOS_UTF8: [u8; 3] = b"\xe2\x80\x99"
+
+@derive(Eq, Copy)
+pub enum Format { Text, Latex, Html, Man, First, Xml, Odf }
+
+/// A region to skip, from `open` to `close`; an empty `close` means a command with `args` arguments.
+struct Pat {
+    open: str
+    close: str
+    args: i32
+}
+
+/// ISO-8859-1 HTML character entities that count as letters.
+const LATIN1: [str; 29] = [
+    "&Agrave;", "&Atilde;", "&Aring;", "&AElig;", "&Egrave;", "&Ecirc;", "&Igrave;", "&Iuml;", "&ETH;", "&Ntilde;",
+    "&Ograve;", "&Oslash;", "&Ugrave;", "&THORN;", "&agrave;", "&atilde;", "&aring;", "&aelig;", "&egrave;", "&ecirc;",
+    "&igrave;", "&iuml;", "&eth;", "&ntilde;", "&ograve;", "&oslash;", "&ugrave;", "&thorn;", "&yuml;"
+]
+
+const XML: [Pat; 3] = [
+    Pat { open: "<!--", close: "-->", args: 0 },
+    Pat { open: "<[cdata[", close: "]]>", args: 0 },
+    Pat { open: "<", close: ">", args: 0 }
+]
+
+const HTML: [Pat; 12] = [
+    Pat { open: "<script", close: "</script>", args: 0 },
+    Pat { open: "<style", close: "</style>", args: 0 },
+    Pat { open: "<code", close: "</code>", args: 0 },
+    Pat { open: "<samp", close: "</samp>", args: 0 },
+    Pat { open: "<kbd", close: "</kbd>", args: 0 },
+    Pat { open: "<var", close: "</var>", args: 0 },
+    Pat { open: "<listing", close: "</listing>", args: 0 },
+    Pat { open: "<address", close: "</address>", args: 0 },
+    Pat { open: "<pre", close: "</pre>", args: 0 },
+    Pat { open: "<!--", close: "-->", args: 0 },
+    Pat { open: "<[cdata[", close: "]]>", args: 0 },
+    Pat { open: "<", close: ">", args: 0 }
+]
+
+/// Attributes whose values are text.
+const HTML_ATTR: [Pat; 3] = [
+    Pat { open: "<img", close: "alt=", args: 0 },
+    Pat { open: "<img", close: "title=", args: 0 },
+    Pat { open: "<a ", close: "title=", args: 0 }
+]
+
+const ODF: [Pat; 6] = [
+    Pat { open: "<office:meta>", close: "</office:meta>", args: 0 },
+    Pat { open: "<office:settings>", close: "</office:settings>", args: 0 },
+    Pat { open: "<office:binary-data>", close: "</office:binary-data>", args: 0 },
+    Pat { open: "<!--", close: "-->", args: 0 },
+    Pat { open: "<[cdata[", close: "]]>", args: 0 },
+    Pat { open: "<", close: ">", args: 0 }
+]
+
+/// Tags that may stand inside a word.
+const ODF_INWORD: [Pat; 2] = [
+    Pat { open: "<text:span", close: ">", args: 0 },
+    Pat { open: "</text:span", close: ">", args: 0 }
+]
+
+const LATEX: [Pat; 82] = [
+    Pat { open: "\\(", close: "\\)", args: 0 },
+    Pat { open: "$$$$", close: "$$$$", args: 0 },
+    Pat { open: "$$", close: "$$", args: 0 },
+    Pat { open: "\\begin{math}", close: "\\end{math}", args: 0 },
+    Pat { open: "\\[", close: "\\]", args: 0 },
+    Pat { open: "\\begin{displaymath}", close: "\\end{displaymath}", args: 0 },
+    Pat { open: "\\begin{equation}", close: "\\end{equation}", args: 0 },
+    Pat { open: "\\begin{equation*}", close: "\\end{equation*}", args: 0 },
+    Pat { open: "\\begin{align}", close: "\\end{align}", args: 0 },
+    Pat { open: "\\begin{align*}", close: "\\end{align*}", args: 0 },
+    Pat { open: "\\begin{lstlisting}", close: "\\end{lstlisting}", args: 0 },
+    Pat { open: "\\cite", close: "", args: 1 },
+    Pat { open: "\\textcite", close: "", args: 1 },
+    Pat { open: "\\autocite", close: "", args: 1 },
+    Pat { open: "\\nocite", close: "", args: 1 },
+    Pat { open: "\\index", close: "", args: 1 },
+    Pat { open: "\\label", close: "", args: 1 },
+    Pat { open: "\\ref", close: "", args: 1 },
+    Pat { open: "\\pageref", close: "", args: 1 },
+    Pat { open: "\\autoref", close: "", args: 1 },
+    Pat { open: "\\parbox", close: "", args: 1 },
+    Pat { open: "\\begin{verbatim}", close: "\\end{verbatim}", args: 0 },
+    Pat { open: "\\verb+", close: "+", args: 0 },
+    Pat { open: "\\verb|", close: "|", args: 0 },
+    Pat { open: "\\verb#", close: "#", args: 0 },
+    Pat { open: "\\verb*", close: "*", args: 0 },
+    Pat { open: "\\documentstyle", close: "\\begin{document}", args: 0 },
+    Pat { open: "\\documentclass", close: "\\begin{document}", args: 0 },
+    Pat { open: "\\usepackage", close: "", args: 1 },
+    Pat { open: "\\includeonly", close: "", args: 1 },
+    Pat { open: "\\include", close: "", args: 1 },
+    Pat { open: "\\input", close: "", args: 1 },
+    Pat { open: "\\vspace", close: "", args: 1 },
+    Pat { open: "\\setlength", close: "", args: 2 },
+    Pat { open: "\\addtolength", close: "", args: 2 },
+    Pat { open: "\\settowidth", close: "", args: 2 },
+    Pat { open: "\\rule", close: "", args: 2 },
+    Pat { open: "\\hspace", close: "", args: 1 },
+    Pat { open: "\\vspace", close: "", args: 1 },
+    Pat { open: "\\\\[", close: "]", args: 0 },
+    Pat { open: "\\pagebreak[", close: "]", args: 0 },
+    Pat { open: "\\nopagebreak[", close: "]", args: 0 },
+    Pat { open: "\\enlargethispage", close: "", args: 1 },
+    Pat { open: "\\begin{tabular}", close: "", args: 1 },
+    Pat { open: "\\addcontentsline", close: "", args: 2 },
+    Pat { open: "\\gls", close: "", args: 1 },
+    Pat { open: "\\glspl", close: "", args: 1 },
+    Pat { open: "\\Gls", close: "", args: 1 },
+    Pat { open: "\\Glspl", close: "", args: 1 },
+    Pat { open: "\\begin{thebibliography}", close: "", args: 1 },
+    Pat { open: "\\bibliography", close: "", args: 1 },
+    Pat { open: "\\bibliographystyle", close: "", args: 1 },
+    Pat { open: "\\bibitem", close: "", args: 1 },
+    Pat { open: "\\begin", close: "", args: 1 },
+    Pat { open: "\\end", close: "", args: 1 },
+    Pat { open: "\\pagestyle", close: "", args: 1 },
+    Pat { open: "\\pagenumbering", close: "", args: 1 },
+    Pat { open: "\\thispagestyle", close: "", args: 1 },
+    Pat { open: "\\newtheorem", close: "", args: 2 },
+    Pat { open: "\\newcommand", close: "", args: 2 },
+    Pat { open: "\\renewcommand", close: "", args: 2 },
+    Pat { open: "\\setcounter", close: "", args: 2 },
+    Pat { open: "\\addtocounter", close: "", args: 1 },
+    Pat { open: "\\stepcounter", close: "", args: 1 },
+    Pat { open: "\\selectlanguage", close: "", args: 1 },
+    Pat { open: "\\inputencoding", close: "", args: 1 },
+    Pat { open: "\\hyphenation", close: "", args: 1 },
+    Pat { open: "\\definecolor", close: "", args: 3 },
+    Pat { open: "\\color", close: "", args: 1 },
+    Pat { open: "\\textcolor", close: "", args: 1 },
+    Pat { open: "\\pagecolor", close: "", args: 1 },
+    Pat { open: "\\colorbox", close: "", args: 2 },
+    Pat { open: "\\fcolorbox", close: "", args: 2 },
+    Pat { open: "\\declaregraphicsextensions", close: "", args: 1 },
+    Pat { open: "\\psfig", close: "", args: 1 },
+    Pat { open: "\\url", close: "", args: 1 },
+    Pat { open: "\\eqref", close: "", args: 1 },
+    Pat { open: "\\cref", close: "", args: 1 },
+    Pat { open: "\\Cref", close: "", args: 1 },
+    Pat { open: "\\vskip", close: "", args: 1 },
+    Pat { open: "\\vglue", close: "", args: 1 },
+    Pat { open: "''", close: "", args: 1 }
+]
+
+// states of the XML automaton
+const ST_NON_WORD: i32 = 0
+const ST_WORD: i32 = 1
+const ST_TAG: i32 = 2
+const ST_CHAR_ENTITY: i32 = 3
+const ST_OTHER_TAG: i32 = 4
+const ST_ATTRIB: i32 = 5
+
+pub struct Parser {
+    kind: Format
+    utf8: bool
+    // word characters below 128 (UTF-8) or 256 (8-bit)
+    wordchars: Vec<bool>
+    wordchars16: Vec<u16>
+    checkurl: bool = false
+    lines: Vec<Vec<u8>>
+    actual: u64 = 0
+    head: u64 = 0
+    token: u64 = 0
+    state: i32 = 0
+    urlline: Vec<bool> = []
+    // LaTeX and XML: index of the open pattern
+    pat: u64 = 0
+    depth: i32 = 0
+    arg: i32 = 0
+    opt: bool = false
+    pat2: u64 = 0
+    prevstate: i32 = 0
+    checkattr: i32 = 0
+    quotmark: u8 = 0
+}
+
+fn blank_lines() -> Vec<Vec<u8>> {
+    let l: Vec<Vec<u8>> = []
+    for _i in 0..MAXPREVLINE {
+        l.push([])
+    }
+    l
+}
+
+/// A parser for 8-bit text, where the bytes in `wordchars` make words.
+pub fn Parser.bytes(kind: Format, wordchars: [u8]) -> Parser {
+    let wc: Vec<bool> = Vec.filled(256, false)
+    for c in wordchars {
+        wc[c.to_u64()] = true
+    }
+    Parser { kind: kind, utf8: false, wordchars: wc, wordchars16: [], lines: blank_lines() }
+}
+
+/// A parser for UTF-8 text, where letters and the sorted `wordchars` make words.
+pub fn Parser.utf(kind: Format, wordchars: [u16]) -> Parser {
+    let wc: Vec<bool> = Vec.filled(128, false)
+    for i in 0..128 {
+        let c = i.to_u16()
+        wc[i] = hunspell.uni_alpha(c) || hunspell.sorted_has(wordchars, c)
+    }
+    Parser { kind: kind, utf8: true, wordchars: wc, wordchars16: wordchars.to_vec(), lines: blank_lines() }
+}
+
+@inline
+fn at0(s: [u8], i: u64) -> u8 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+@inline
+fn starts_at(s: [u8], i: u64, p: [u8]) -> bool {
+    i + p.len() <= s.len() && hunspell.eq(s[i..i + p.len()], p)
+}
+
+/// Whether the character at `i` of the current line belongs to a word.
+@inline
+fn Parser.wordchar(p: Parser, i: u64) -> bool {
+    let c = at0(p.lines[p.actual], i)
+    if c == 0 {
+        return false
+    }
+    if !p.utf8 || c < 128 {
+        return p.wordchars[c.to_u64()]
+    }
+    p.wordchar_wide(i)
+}
+
+fn Parser.wordchar_wide(p: Parser, i: u64) -> bool {
+    let s = p.lines[p.actual][i..p.lines[p.actual].len()]
+    let b0 = s[0].to_u16()
+    if b0 < 192 || b0 >= 240 {
+        return p.wide(65533) && b0 < 240
+    }
+    let b1 = at0(s, 1)
+    if !hunspell.is_cont(b1) {
+        return p.wide(65533)
+    }
+    if b0 < 224 {
+        return p.wide(((b0 & 31) << 6) | (b1.to_u16() & 63))
+    }
+    let b2 = at0(s, 2)
+    if !hunspell.is_cont(b2) {
+        return p.wide(65533)
+    }
+    p.wide(((b0 & 15) << 12) | ((b1.to_u16() & 63) << 6) | (b2.to_u16() & 63))
+}
+
+fn Parser.wide(p: Parser, c: u16) -> bool {
+    hunspell.uni_alpha(c) || hunspell.sorted_has(p.wordchars16, c)
+}
+
+/// Whether the ASCII apostrophe is a word character.
+@inline
+fn Parser.apos(p: Parser) -> bool {
+    p.wordchars[39]
+}
+
+/// Length of the entity that starts at the head, or 0.
+fn Parser.latin1(p: Parser) -> u64 {
+    if at0(p.lines[p.actual], p.head) != '&' {
+        return 0
+    }
+    for e in LATIN1 {
+        let b = std.bytes.of_str(e)
+        if starts_at(p.lines[p.actual], p.head, b) {
+            return b.len()
+        }
+    }
+    0
+}
+
+/// Steps `pos` over one character; true at the end of the line.
+@inline
+fn Parser.next_char(p: Parser, mut pos: u64) -> bool {
+    let s = p.lines[p.actual][0..p.lines[p.actual].len()]
+    if pos >= s.len() {
+        return true
+    }
+    let wide = p.utf8 && s[pos] >= 128
+    pos += 1
+    if wide {
+        while pos < s.len() && hunspell.is_cont(s[pos]) {
+            pos += 1
+        }
+    }
+    false
+}
+
+fn Parser.step(mut p: Parser) -> bool {
+    let h = p.head
+    let end = p.next_char(mut h)
+    p.head = h
+    end
+}
+
+pub fn Parser.put_line(mut p: Parser, word: [u8]) {
+    p.actual = (p.actual + 1) % MAXPREVLINE
+    let a = p.actual
+    hunspell.assign(mut p.lines[a], hunspell.cstr(word))
+    p.token = 0
+    p.head = 0
+    p.check_urls()
+}
+
+pub fn Parser.prevline(p: Parser, n: u64) -> [u8] {
+    let i = (p.actual + MAXPREVLINE - n) % MAXPREVLINE
+    p.lines[i][0..p.lines[i].len()]
+}
+
+pub fn Parser.line(p: Parser) -> [u8] {
+    p.prevline(0)
+}
+
+pub fn Parser.tokenpos(p: Parser) -> u64 {
+    p.token
+}
+
+fn Parser.is_url_char(p: Parser, ch: u8, i: u64) -> bool {
+    if p.wordchar(i) || (ch >= '0' && ch <= '9') {
+        return true
+    }
+    ch == '-' || ch == '_' || ch == '\\' || ch == '.' || ch == ':' || ch == '/' || ch == '~' || ch == '%' || ch == '*' ||
+        ch == '$' || ch == '[' || ch == ']' || ch == '?' || ch == '!'
+}
+
+/// Marks URLs, mail addresses and paths in `urlline`. Marks on continuation bytes outlive the line, as upstream.
+fn Parser.check_urls(mut p: Parser) {
+    let mask = std.mem.take(mut p.urlline)
+    let a = p.actual
+    let n = p.lines[a].len() + 1
+    if mask.len() > n {
+        mask.truncate(n)
+    }
+    while mask.len() < n {
+        mask.push(false)
+    }
+    let in_word = false
+    let url = false
+    let h: u64 = 0
+    let tok: u64 = 0
+    while true {
+        let ch = at0(p.lines[a], h)
+        if !in_word {
+            if p.wordchar(h) {
+                in_word = true
+                tok = h
+            } else if ch == '/' {
+                in_word = true
+                tok = h
+                url = true
+            }
+        } else if ch == '@' || (ch == ':' && (starts_at(p.lines[a], h, b":\\") || starts_at(p.lines[a], h, b"://"))) {
+            url = true
+        } else if !p.is_url_char(ch, h) {
+            in_word = false
+            if url {
+                for i in tok..h {
+                    mask[i] = true
+                }
+            }
+            url = false
+        }
+        mask[h] = false
+        if p.next_char(mut h) {
+            break
+        }
+    }
+    p.urlline = mask
+}
+
+/// Takes the token that ends at the head; false when it is a URL, or only a colon.
+fn Parser.alloc(mut p: Parser, mut t: Vec<u8>) -> bool {
+    let a = p.actual
+    let n = p.lines[a].len()
+    while p.head < n && p.urlline[p.head] {
+        p.head += 1
+    }
+    if !p.checkurl && p.urlline[p.token] {
+        return false
+    }
+    let end = p.head
+    // the colon ends words in Finnish and Swedish
+    if end > p.token && p.lines[a][end - 1] == ':' {
+        end -= 1
+        if end == p.token {
+            t.clear()
+            return false
+        }
+    }
+    hunspell.assign(mut t, p.lines[a][p.token..end])
+    true
+}
+
+/// Moves the head over a typographic apostrophe inside a word.
+fn Parser.skip_apos8(mut p: Parser) -> bool {
+    if p.utf8 && p.apos() && starts_at(p.lines[p.actual], p.head, APOS_UTF8) && p.wordchar(p.head + 3) {
+        p.head += 2
+        return true
+    }
+    false
+}
+
+/// Whether an apostrophe of either form may stand inside words.
+fn Parser.any_apos(p: Parser) -> bool {
+    p.apos() || (p.utf8 && p.wide(8217))
+}
+
+/// The next word of the line into `t`; false at the end of the line.
+pub fn Parser.next_token(mut p: Parser, mut t: Vec<u8>) -> bool {
+    match p.kind {
+        .Text => p.next_text(mut t)
+        .Latex => p.next_latex(mut t)
+        .Man => p.next_man(mut t)
+        .First => p.next_first(mut t)
+        .Html => p.next_xml(HTML, HTML_ATTR, [], mut t)
+        .Xml => p.next_xml(XML, [], [], mut t)
+        .Odf => p.next_xml(ODF, [], ODF_INWORD, mut t)
+    }
+}
+
+fn Parser.next_text(mut p: Parser, mut t: Vec<u8>) -> bool {
+    while true {
+        if p.state == 0 {
+            if p.wordchar(p.head) {
+                p.state = 1
+                p.token = p.head
+            } else {
+                let l = p.latin1()
+                if l > 0 {
+                    p.state = 1
+                    p.token = p.head
+                    p.head += l - 1
+                }
+            }
+        } else {
+            let l = p.latin1()
+            if l > 0 {
+                p.head += l - 1
+            } else if at0(p.lines[p.actual], p.head) == 39 && p.any_apos() && p.wordchar(p.head + 1) {
+                p.head += 1
+            } else if !p.skip_apos8() && !p.wordchar(p.head) {
+                p.state = 0
+                if p.alloc(mut t) {
+                    return true
+                }
+            }
+        }
+        if p.step() {
+            return false
+        }
+    }
+    false
+}
+
+fn Parser.next_first(mut p: Parser, mut t: Vec<u8>) -> bool {
+    t.clear()
+    let l = p.line()
+    let tab = hunspell.find_char(l, '\t', 0)
+    if tab != NONE && tab > p.token {
+        t.push_bytes(l[0..tab])
+        p.token = tab
+        return true
+    }
+    false
+}
+
+fn Parser.next_man(mut p: Parser, mut t: Vec<u8>) -> bool {
+    while true {
+        let c = at0(p.lines[p.actual], p.head)
+        if p.state == 0 {
+            p.state = if at0(p.lines[p.actual], 0) == '.' { 4 } else { 2 }
+        }
+        if p.state == 4 {
+            // the leading dot itself is not looked at as an argument
+            p.state = 1
+        } else if p.state == 1 {
+            if c == ' ' {
+                p.state = 2
+            }
+        } else if p.state == 2 {
+            if p.wordchar(p.head) {
+                p.state = 3
+                p.token = p.head
+            } else if c == '\\' && at0(p.lines[p.actual], p.head + 1) == 'f' && at0(p.lines[p.actual], p.head + 2) != 0 {
+                p.head += 2
+            }
+        } else if !p.wordchar(p.head) {
+            p.state = 2
+            if p.alloc(mut t) {
+                return true
+            }
+        }
+        if p.step() {
+            p.state = 0
+            return false
+        }
+    }
+    false
+}
+
+@inline
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// Index of the first pattern whose start (or end) matches at the head, letter case aside, or NONE.
+fn Parser.look(p: Parser, pats: [Pat], closing: bool) -> u64 {
+    let a = p.actual
+    let c0 = ascii_lower(at0(p.lines[a], p.head))
+    if closing {
+        for i in 0..pats.len() {
+            if matches_at(p.lines[a], p.head, c0, pats[i].close) {
+                return i
+            }
+        }
+    } else if c0 == '<' || c0 == '\\' || c0 == '$' || c0 == 39 {
+        // every pattern starts with one of these
+        for i in 0..pats.len() {
+            if matches_at(p.lines[a], p.head, c0, pats[i].open) {
+                return i
+            }
+        }
+    }
+    NONE
+}
+
+/// Whether `pat` is at `at` in `s`, letter case aside; `c0` is the character there in lower case.
+@inline
+fn matches_at(s: [u8], at: u64, c0: u8, pat: str) -> bool {
+    if pat.len() == 0 || pat.byte(0) != c0 {
+        return false
+    }
+    for j in 1..pat.len() {
+        if ascii_lower(at0(s, at + j)) != pat.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+fn Parser.next_latex(mut p: Parser, mut t: Vec<u8>) -> bool {
+    t.clear()
+    let slash = false
+    while true {
+        let a = p.actual
+        let c = at0(p.lines[a], p.head)
+        if p.state == 0 {
+            p.pat = p.look(LATEX, false)
+            if p.pat != NONE {
+                if LATEX[p.pat].close.len() > 0 {
+                    p.state = 2
+                } else {
+                    p.state = 4
+                    p.depth = 0
+                    p.arg = 0
+                    p.opt = true
+                }
+                p.head += LATEX[p.pat].open.len() - 1
+            } else if c == '%' {
+                p.state = 5
+            } else if p.wordchar(p.head) {
+                p.state = 1
+                p.token = p.head
+            } else if c == '\\' {
+                let d = at0(p.lines[a], p.head + 1)
+                if d == '\\' || d == '$' || d == '%' {
+                    p.head += 1
+                } else {
+                    p.state = 3
+                }
+            }
+        } else if p.state == 1 {
+            if c == 39 && p.any_apos() && p.wordchar(p.head + 1) {
+                p.head += 1
+            } else if !p.skip_apos8() {
+                let plain_end = !p.wordchar(p.head)
+                let quotes = !plain_end && c == 39 && at0(p.lines[a], p.head + 1) == 39
+                if plain_end || quotes {
+                    p.state = 0
+                    let ok = p.alloc(mut t)
+                    if quotes {
+                        p.head += 2
+                    }
+                    if ok {
+                        return true
+                    }
+                }
+            }
+        } else if p.state == 2 {
+            let i = p.look(LATEX, true)
+            if i != NONE && LATEX[i].close == LATEX[p.pat].close {
+                p.state = 0
+                p.head += LATEX[p.pat].close.len() - 1
+            }
+        } else if p.state == 3 {
+            let d = ascii_lower(c)
+            if d < 'a' || d > 'z' {
+                p.state = 0
+                p.head -= 1
+            }
+        } else if p.state == 4 {
+            if slash && c != 0 {
+                slash = false
+                p.head += 1
+            } else if c == '\\' {
+                slash = true
+            } else if c == '{' || (p.opt && c == '[') {
+                p.depth += 1
+                p.opt = false
+            } else if c == '}' {
+                p.depth -= 1
+                if p.depth == 0 {
+                    p.opt = true
+                    p.arg += 1
+                }
+                if (p.depth == 0 && p.arg == LATEX[p.pat].args) || p.depth < 0 {
+                    p.state = 0
+                }
+            } else if c == ']' {
+                p.depth -= 1
+            }
+        }
+        if p.step() {
+            if p.state == 5 {
+                p.state = 0
+            }
+            return false
+        }
+    }
+    false
+}
+
+fn Parser.next_xml(mut p: Parser, pats: [Pat], attrs: [Pat], inword: [Pat], mut t: Vec<u8>) -> bool {
+    t.clear()
+    while true {
+        let a = p.actual
+        let c = at0(p.lines[a], p.head)
+        if p.state == ST_NON_WORD {
+            p.prevstate = ST_NON_WORD
+            p.pat = p.look(pats, false)
+            if p.pat != NONE {
+                p.pat2 = p.look(attrs, false)
+                p.checkattr = if p.pat2 != NONE { 1 } else { 0 }
+                p.state = ST_TAG
+            } else if p.wordchar(p.head) {
+                p.state = ST_WORD
+                p.token = p.head
+            } else {
+                let l = p.latin1()
+                if l > 0 {
+                    p.state = ST_WORD
+                    p.token = p.head
+                    p.head += l - 1
+                } else if c == '&' {
+                    p.state = ST_CHAR_ENTITY
+                }
+            }
+        } else if p.state == ST_WORD {
+            let l = p.latin1()
+            if l > 0 {
+                p.head += l - 1
+            } else if c == '&' && p.any_apos() && starts_at(p.lines[a], p.head, APOS_ENTITY) && p.wordchar(p.head + 6) {
+                p.head += 5
+            } else if !p.skip_apos8() && !p.wordchar(p.head) {
+                let inside = false
+                let k = p.look(inword, false)
+                if k != NONE {
+                    let close = std.bytes.of_str(inword[k].close)
+                    let pos = hunspell.find_from(p.lines[a], close, p.head)
+                    if pos != NONE {
+                        let endpos = pos + close.len() - 1
+                        if p.wordchar(endpos + 1) {
+                            p.head = endpos
+                            inside = true
+                        }
+                    }
+                }
+                if !inside {
+                    p.state = p.prevstate
+                    if p.alloc(mut t) {
+                        return true
+                    }
+                }
+            }
+        } else if p.state == ST_TAG {
+            let i = if p.checkattr == 1 { p.look(attrs, true) } else { NONE }
+            if i != NONE && attrs[i].open == attrs[p.pat2].open {
+                p.checkattr = 2
+            } else if p.checkattr > 0 && c == '>' {
+                p.state = ST_NON_WORD
+            } else {
+                let j = p.look(pats, true)
+                if j != NONE && pats[j].close == pats[p.pat].close {
+                    p.state = ST_NON_WORD
+                    p.head += pats[p.pat].close.len() - 1
+                } else if (c == 34 || c == 39) && pats[p.pat].open == "<" {
+                    p.quotmark = c
+                    p.state = ST_ATTRIB
+                }
+            }
+        } else if p.state == ST_ATTRIB {
+            p.prevstate = ST_ATTRIB
+            if c == p.quotmark {
+                p.state = ST_TAG
+                if p.checkattr == 2 {
+                    p.checkattr = 1
+                }
+            } else if p.checkattr == 2 && p.wordchar(p.head) {
+                p.state = ST_WORD
+                p.token = p.head
+            } else if c == '&' {
+                p.state = ST_CHAR_ENTITY
+            }
+        } else if p.state == ST_CHAR_ENTITY && c == ';' {
+            p.state = p.prevstate
+            if p.head > 0 {
+                p.head -= 1
+            }
+        }
+        if p.step() {
+            return false
+        }
+    }
+    false
+}
+
+/// The token without tags inside the word (ODF); other formats return it as it is.
+pub fn Parser.get_word(p: Parser, tok: [u8]) -> Vec<u8> {
+    let w = tok.to_vec()
+    if p.kind != .Odf {
+        return w
+    }
+    for e in ODF_INWORD {
+        while true {
+            let pos = hunspell.find_from(w, std.bytes.of_str(e.open), 0)
+            if pos == NONE {
+                break
+            }
+            let end = hunspell.find_from(w, std.bytes.of_str(e.close), pos)
+            if end == NONE {
+                return w
+            }
+            let rest = w[end + e.close.len()..w.len()].to_vec()
+            w.truncate(pos)
+            w.push_bytes(rest)
+        }
+    }
+    w
+}
+
+/// Puts `word` in place of the last token and moves the head back to its start.
+pub fn Parser.change_token(mut p: Parser, word: [u8]) {
+    let r = hunspell.cstr(word).to_vec()
+    if p.kind == .Html || p.kind == .Xml || p.kind == .Odf {
+        hunspell.strrep(mut r, b"&", b"__namp;__")
+        hunspell.strrep(mut r, b"__namp;__", b"&amp;")
+        hunspell.strrep(mut r, b"'", APOS_ENTITY)
+        hunspell.strrep(mut r, b"\"", b"&quot;")
+        hunspell.strrep(mut r, b">", b"&gt;")
+        hunspell.strrep(mut r, b"<", b"&lt;")
+    }
+    let a = p.actual
+    let rest = p.lines[a][p.head..p.lines[a].len()].to_vec()
+    p.lines[a].truncate(p.token)
+    p.lines[a].push_bytes(r)
+    p.lines[a].push_bytes(rest)
+    p.head = p.token
+    p.check_urls()
+}

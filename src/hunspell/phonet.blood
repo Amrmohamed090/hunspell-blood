@@ -1,0 +1,223 @@
+// Port of Hunspell 1.7.6 src/hunspell/phonet.cxx: PHONE rules, after Aspell's phonetic code.
+namespace hunspell
+
+const MAXPHONETUTF8LEN: u64 = 1024
+
+pub struct PhoneTable {
+    // pairs of pattern and replacement; ended by two empty strings
+    rules: Vec<Vec<u8>> = []
+    hash: Vec<i32> = []
+}
+
+pub fn PhoneTable.init_hash(mut t: PhoneTable) {
+    t.hash = Vec.filled(256, -1)
+    let i: u64 = 0
+    while i < t.rules.len() && t.rules[i].len() > 0 {
+        let k = t.rules[i][0].to_u64()
+        if t.hash[k] < 0 {
+            t.hash[k] = i.to_i32()
+        }
+        i += 2
+    }
+}
+
+/// Byte `i` of a C string, 0 at and after its end.
+@inline
+fn at0(s: [u8], i: u64) -> u8 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+fn isalpha8(c: u8) -> bool {
+    c >= 128 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/// `strchr("(-<^$", c) == nullptr`; the terminator counts as found.
+fn plain_rule_char(c: u8) -> bool {
+    !(c == '(' || c == '-' || c == '<' || c == '^' || c == '$' || c == 0)
+}
+
+/// `strchr(s + from, c) != nullptr`.
+fn chr_in(s: [u8], from: u64, c: u8) -> bool {
+    c == 0 || find_char(s, c, from) != NPOS
+}
+
+/// Moves the tail at `from` down to `to`.
+fn strmove(mut w: Vec<u8>, to: u64, from: u64) {
+    let end = w.len()
+    let n = if from < end { end - from } else { 0 }
+    if n > 0 {
+        w.copy_within(to, from, n)
+    }
+    w.truncate(to + n)
+}
+
+/// Phonetic form of an upper-case word.
+pub fn phonet(inword: [u8], t: PhoneTable) -> Vec<u8> {
+    let target: Vec<u8> = []
+    let len = inword.len()
+    if len > MAXPHONETUTF8LEN {
+        return target
+    }
+    let word = cstr(inword).to_vec()
+    let i: u64 = 0
+    let z = false
+    let k: u64 = 0
+    let p0: i32 = -333
+    while i < word.len() {
+        let c = word[i]
+        let z0 = false
+        let nn = t.hash[c.to_u64()]
+        if nn >= 0 {
+            let n = nn.to_u64()
+            while n < t.rules.len() && at0(t.rules[n], 0) == c {
+                k = 1
+                let p: i32 = 5
+                let r: [u8] = t.rules[n]
+                let s: u64 = 1
+                while at0(r, s) != 0 && at0(word, i + k) == r[s] && !is_digit(r[s]) && plain_rule_char(r[s]) {
+                    k += 1
+                    s += 1
+                }
+                if at0(r, s) == '(' {
+                    let w = at0(word, i + k)
+                    if isalpha8(w) && chr_in(r, s + 1, w) {
+                        k += 1
+                        while at0(r, s) != 0 && at0(r, s) != ')' {
+                            s += 1
+                        }
+                        if at0(r, s) == ')' {
+                            s += 1
+                        }
+                    }
+                }
+                p0 = at0(r, s).to_i8().to_i32()
+                let k0 = k
+                while at0(r, s) == '-' && k > 1 {
+                    k -= 1
+                    s += 1
+                }
+                if at0(r, s) == '<' {
+                    s += 1
+                }
+                if is_digit(at0(r, s)) {
+                    p = (r[s] - '0').to_i32()
+                    s += 1
+                }
+                if at0(r, s) == '^' && at0(r, s + 1) == '^' {
+                    s += 1
+                }
+                let q = at0(r, s)
+                let before = i > 0 && isalpha8(word[i - 1])
+                let after = isalpha8(at0(word, i + k0))
+                if q == 0 || (q == '^' && !before && (at0(r, s + 1) != '$' || !after))
+                    || (q == '$' && before && !after)
+                {
+                    // follow-up rules
+                    let c0 = at0(word, i + k - 1)
+                    let nf = t.hash[c0.to_u64()]
+                    if k > 1 && nf >= 0 && p0 != 45 && at0(word, i + k) != 0 {
+                        let n0 = nf.to_u64()
+                        while n0 < t.rules.len() && at0(t.rules[n0], 0) == c0 {
+                            k0 = k
+                            p0 = 5
+                            let r0: [u8] = t.rules[n0]
+                            let s0: u64 = 1
+                            while at0(r0, s0) != 0 && at0(word, i + k0) == r0[s0] && !is_digit(r0[s0])
+                                && plain_rule_char(r0[s0])
+                            {
+                                k0 += 1
+                                s0 += 1
+                            }
+                            if at0(r0, s0) == '(' {
+                                let w = at0(word, i + k0)
+                                if isalpha8(w) && chr_in(r0, s0 + 1, w) {
+                                    k0 += 1
+                                    while at0(r0, s0) != ')' && at0(r0, s0) != 0 {
+                                        s0 += 1
+                                    }
+                                    if at0(r0, s0) == ')' {
+                                        s0 += 1
+                                    }
+                                }
+                            }
+                            while at0(r0, s0) == '-' {
+                                s0 += 1
+                            }
+                            if at0(r0, s0) == '<' {
+                                s0 += 1
+                            }
+                            if is_digit(at0(r0, s0)) {
+                                p0 = (r0[s0] - '0').to_i32()
+                                s0 += 1
+                            }
+                            let q0 = at0(r0, s0)
+                            if q0 == 0 || (q0 == '$' && !isalpha8(at0(word, i + k0))) {
+                                if k0 == k || p0 < p {
+                                    n0 += 2
+                                    continue
+                                }
+                                break
+                            }
+                            n0 += 2
+                        }
+                        if p0 >= p && n0 < t.rules.len() && at0(t.rules[n0], 0) == c0 {
+                            n += 2
+                            continue
+                        }
+                    }
+                    // replace
+                    let out: [u8] = t.rules[n + 1]
+                    let o: u64 = 0
+                    p0 = if find_char(r, '<', 1) != NPOS { 1 } else { 0 }
+                    if p0 == 1 && !z {
+                        let tl = target.len()
+                        if tl > 0 && out.len() > 0 && (target[tl - 1] == c || target[tl - 1] == out[0]) {
+                            target.truncate(tl - 1)
+                        }
+                        z0 = true
+                        z = true
+                        k0 = 0
+                        while o < out.len() && i + k0 < word.len() {
+                            word[i + k0] = out[o]
+                            k0 += 1
+                            o += 1
+                        }
+                        if k > k0 {
+                            strmove(mut word, i + k0, i + k)
+                        }
+                        c = at0(word, i)
+                    } else {
+                        i += k - 1
+                        z = false
+                        while o + 1 < out.len() && target.len() < len {
+                            if target.len() == 0 || target[target.len() - 1] != out[o] {
+                                target.push(out[o])
+                            }
+                            o += 1
+                        }
+                        c = at0(out, o)
+                        if find_from(r, b"^^", 1) != NPOS {
+                            if c != 0 {
+                                target.push(c)
+                            }
+                            strmove(mut word, 0, i + 1)
+                            i = 0
+                            z0 = true
+                        }
+                    }
+                    break
+                }
+                n += 2
+            }
+        }
+        if !z0 {
+            if k > 0 && p0 == 0 && target.len() < len && c != 0 {
+                target.push(c)
+            }
+            i += 1
+            z = false
+            k = 0
+        }
+    }
+    target
+}

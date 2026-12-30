@@ -1,0 +1,1209 @@
+// Port of Hunspell 1.7.6 src/tools/hunspell.cxx: the `hunspell` command.
+namespace hunspell.cli
+
+const VERSION: str = "1.7.6"
+const DMAX: u64 = 10
+const LIBDIR: str = "/usr/local/share/hunspell:/usr/local/share/myspell:/usr/local/share/myspell/dicts:/usr/share/hunspell:/usr/share/myspell:/usr/share/myspell/dicts"
+const LODIR: str = "/opt/libreoffice/share/extensions:/usr/lib/libreoffice/share/extensions:/usr/lib64/libreoffice/share/extensions"
+const ODF_EXT: [u8; 31] = b"odt|ott|odp|otp|odg|otg|ods|ots"
+const APOS_ENTITY: [u8; 6] = b"&apos;"
+const APOS_UTF8: [u8; 3] = b"\xe2\x80\x99"
+const DICBASENAME: str = ".hunspell_"
+const SPELL_COMPOUND: u32 = 1
+
+@derive(Eq, Copy)
+enum Mode {
+    Normal
+    // print only bad words
+    BadWord
+    // print only bad words from one word per line input
+    WordFilter
+    // print only lines with bad words
+    BadLine
+    Stem
+    Analyze
+    // ispell's pipe interface
+    Pipe
+    // corrections: with line numbers, applied to the text, as a sed script, with file names
+    Auto0
+    Auto
+    Auto2
+    Auto3
+    Suffix
+    Trace
+}
+
+/// Everything the command keeps while it runs.
+struct Cli {
+    out: Out
+    conv: Converters
+    dics: Vec<hunspell.Hunspell> = []
+    dic_enc: Vec<Vec<u8>> = []
+    ui_enc: Vec<u8>
+    io_enc: Option<Vec<u8>> = .None
+    mode: Mode = .Normal
+    printgood: bool = false
+    trace: bool = false
+    nodefaultpriv: bool = false
+    checkurl: bool = false
+    checkapos: bool = false
+    warn: bool = false
+    multiple_files: bool = false
+    dicname: Vec<u8> = []
+    privdic: Option<Vec<u8>> = .None
+    home: Option<Vec<u8>> = .None
+    // printf's text for the null file name of standard input
+    file: Vec<u8>
+    // word characters for 8-bit input, and for UTF-8 input
+    wordchars: Vec<u8> = []
+    wordchars16: Vec<u16> = []
+    // the interactive screen: whether the user changed the text
+    modified: bool = false
+    win: u64 = 0
+}
+
+fn env(name: str) -> Option<Vec<u8>> needs { std.sys.Env } {
+    let got = std.os.env_bytes(name)
+    if got is .Some(b) {
+        let v: Vec<u8> = []
+        v.push_bytes(b)
+        return .Some(v)
+    }
+    .None
+}
+
+fn same(a: [u8], b: str) -> bool {
+    hunspell.eq(a, std.bytes.of_str(b))
+}
+
+/// Converts between encodings; reports an unknown pair or invalid text on standard error.
+fn Cli.chenc(mut c: Cli, s: [u8], from: [u8], to: [u8], context: [u8]) -> Vec<u8> needs { LibC, std.sys.Stdio } {
+    if s.len() == 0 || hunspell.eq(from, to) {
+        return s.to_vec()
+    }
+    let k = c.conv.find(from, to)
+    if k < 0 {
+        c.complain(context, "error - iconv_open: %s -> %s\n", from, to)
+        return s.to_vec()
+    }
+    let (r, ok) = c.conv.run(k.to_u64(), s)
+    if !ok {
+        c.complain(context, "error - iconv: %s -> %s\n", from, to)
+    }
+    r
+}
+
+fn Cli.complain(_c: Cli, context: [u8], what: str, from: [u8], to: [u8]) needs { LibC, std.sys.Stdio } {
+    let m: Vec<u8> = []
+    if context.len() > 0 {
+        m.push_bytes(context)
+        m.push_bytes(b": ")
+    }
+    m.push_bytes(fmt(tr(what), [from.to_vec(), to.to_vec()]))
+    err(m)
+}
+
+fn Cli.io(c: Cli) -> Vec<u8> {
+    if c.io_enc is .Some(e) { e.clone() } else { c.ui_enc.clone() }
+}
+
+fn Cli.io_to_ui(mut c: Cli, s: [u8]) -> Vec<u8> needs { LibC, std.sys.Stdio } {
+    let a = c.io()
+    let b = c.ui_enc.clone()
+    c.chenc(s, a, b, b"")
+}
+
+fn Cli.io_to_dic(mut c: Cli, s: [u8], d: u64) -> Vec<u8> needs { LibC, std.sys.Stdio } {
+    let a = c.io()
+    let b = c.dic_enc[d].clone()
+    c.chenc(s, a, b, b"")
+}
+
+fn Cli.dic_to_io(mut c: Cli, s: [u8], d: u64) -> Vec<u8> needs { LibC, std.sys.Stdio } {
+    let a = c.dic_enc[d].clone()
+    let b = c.io()
+    c.chenc(s, a, b, b"")
+}
+
+fn Cli.dic_to_ui(mut c: Cli, s: [u8], d: u64) -> Vec<u8> needs { LibC, std.sys.Stdio } {
+    let a = c.dic_enc[d].clone()
+    let b = c.ui_enc.clone()
+    c.chenc(s, a, b, b"")
+}
+
+/// Prints the trace records that dictionary `d` collected.
+fn Cli.show_trace(mut c: Cli, d: u64) needs { LibC, std.sys.Stdio } {
+    if !c.trace {
+        return
+    }
+    let lines = c.dics[d].take_trace()
+    for l in lines {
+        for _i in 0..l.depth {
+            c.out.put(b"  ")
+        }
+        let t = c.dic_to_ui(l.text, d)
+        c.out.put(t)
+        c.out.put(b"\n")
+    }
+}
+
+fn Cli.suggest(mut c: Cli, d: u64, w: [u8]) -> Vec<Vec<u8>> needs { LibC, std.sys.Stdio } {
+    let r = c.dics[d].suggest(w)
+    c.show_trace(d)
+    r
+}
+
+fn is_utf8_name(e: [u8]) -> bool {
+    same(e, "UTF-8") || same(e, "utf-8") || same(e, "UTF8") || same(e, "utf8")
+}
+
+/// Sets the word characters for UTF-8 input.
+fn Cli.utf_wordchars(mut c: Cli) needs { LibC, std.sys.Stdio } {
+    let denc = c.dic_enc[0].clone()
+    c.wordchars16 = c.dics[0].d.a.wordchars16.clone()
+    if same(denc, "UTF-8") || c.dics[0].d.a.wordchars.len() == 0 {
+        return
+    }
+    let k = c.conv.find(denc, b"UTF-8")
+    if k < 0 {
+        err(fmt(tr("error - iconv_open: %s -> UTF-8\n"), [denc]))
+        c.wordchars16 = []
+        return
+    }
+    let (u, _) = c.conv.run(k.to_u64(), c.dics[0].d.a.wordchars)
+    let w: Vec<u16> = []
+    let _ = hunspell.u8_u16(mut w, hunspell.cstr(u))
+    w.sort()
+    c.wordchars16 = w
+}
+
+/// Sets the word characters for 8-bit input: the letters of its character set and those of the dictionary.
+fn Cli.byte_wordchars(mut c: Cli) needs { LibC, std.sys.Stdio } {
+    let letters: Vec<u8> = []
+    let ioe = c.io()
+    let denc = c.dic_enc[0].clone()
+    let k = c.conv.find(ioe, b"UTF-8")
+    if k < 0 {
+        err(fmt(tr("error - iconv_open: %s -> UTF-8\n"), [ioe.clone()]))
+    } else {
+        for i in 32..256 {
+            let (u, ok) = c.conv.run(k.to_u64(), [i.to_u8()])
+            if ok {
+                let w: Vec<u16> = []
+                let _ = hunspell.u8_u16(mut w, u)
+                if w.len() > 0 && hunspell.uni_alpha(w[0]) {
+                    letters.push(i.to_u8())
+                }
+            }
+        }
+    }
+    let wc = c.dics[0].d.a.wordchars.clone()
+    if wc.len() > 0 {
+        // upstream counts a UTF-8 list in characters, which cuts it short
+        let n = if same(denc, "UTF-8") { c.dics[0].d.a.wordchars16.len() } else { wc.len() }
+        let j = c.conv.find(denc, ioe)
+        if j < 0 {
+            err(fmt(tr("error - iconv_open: %s -> %s\n"), [denc, ioe]))
+        } else {
+            wc.push(0)
+            let (r, _) = c.conv.run(j.to_u64(), wc[0..std.num.min(n + 1, wc.len())])
+            letters.push_bytes(r)
+        }
+    }
+    let l = hunspell.cstr(letters).to_vec()
+    if l.len() > 0 {
+        c.wordchars = l
+    }
+}
+
+fn Cli.get_parser(mut c: Cli, format: hunspell.parsers.Format, extension: Option<Vec<u8>>) -> hunspell.parsers.Parser
+    needs { LibC, std.sys.Stdio } {
+    let ioe = c.io()
+    let utf = false
+    if c.io_enc is .Some(e) {
+        utf = is_utf8_name(e)
+        if utf {
+            ioe = b"UTF-8".to_vec()
+        }
+    } else {
+        utf = same(ioe, "UTF-8")
+    }
+    c.io_enc = .Some(ioe)
+    if utf {
+        c.utf_wordchars()
+    } else {
+        c.byte_wordchars()
+    }
+    let kind = format
+    if kind == .Text {
+        if extension is .Some(x) {
+            kind = format_of(x)
+        }
+    }
+    let p = if utf && kind != .First {
+        hunspell.parsers.Parser.utf(kind, c.wordchars16)
+    } else {
+        hunspell.parsers.Parser.bytes(kind, c.wordchars)
+    }
+    p.checkurl = c.checkurl
+    p
+}
+
+fn is_odf_ext(x: [u8]) -> bool {
+    x.len() == 3 && hunspell.has(ODF_EXT, x)
+}
+
+fn format_of(x: [u8]) -> hunspell.parsers.Format {
+    if same(x, "html") || same(x, "htm") || same(x, "xhtml") {
+        return .Html
+    }
+    if same(x, "xml") {
+        return .Xml
+    }
+    if is_odf_ext(x) || (x.len() == 4 && x[0] == 'f' && is_odf_ext(x[1..4])) {
+        return .Odf
+    }
+    if x.len() > 0 && x[0] > '0' && x[0] <= '9' {
+        return .Man
+    }
+    if same(x, "tex") {
+        return .Latex
+    }
+    .Text
+}
+
+/// The part of `s` after the last `c`, or all of it.
+fn basename(s: [u8], c: u8) -> Vec<u8> {
+    let i = s.len()
+    while i > 0 {
+        if s[i - 1] == c {
+            return s[i..s.len()].to_vec()
+        }
+        i -= 1
+    }
+    s.to_vec()
+}
+
+/// Runs a personal dictionary line: a word, `*word` to forbid one, or `word/model`. True is an error.
+fn Cli.putdic(mut c: Cli, in_word: [u8], d: u64, context: [u8]) -> bool needs { LibC, std.sys.Stdio } {
+    let ui = c.ui_enc.clone()
+    let de = c.dic_enc[0].clone()
+    let word = c.chenc(in_word, ui, de, context)
+    if word.len() == 0 {
+        return false
+    }
+    let w = hunspell.find_char(word, '/', 1)
+    if w == hunspell.NPOS {
+        if word[0] == '*' {
+            return c.dics[d].remove(word[1..word.len()])
+        }
+        return c.dics[d].add(word)
+    }
+    let from = w + 1
+    if from < word.len() && word[from] == '/' {
+        from += 1
+    }
+    c.dics[d].add_with_affix(word[0..w], word[from..word.len()])
+}
+
+fn Cli.load_privdic(mut c: Cli, name: [u8]) needs { LibC, std.sys.Fs, std.sys.Stdio } {
+    let got = Lines.of_file(name)
+    if move got is .Some(l) {
+        let buf: Vec<u8> = []
+        let n: u64 = 0
+        while l.next(mut c.out, mut buf) {
+            n += 1
+            let ctx = cat([name.to_vec(), of(":$n: '"), buf.clone(), of("'")])
+            c.putdic(buf, 0, ctx)
+        }
+    }
+}
+
+/// Appends `words` to the personal dictionary and clears them: -1 without a home folder, 0 when it cannot be written.
+fn Cli.save_dicwords(mut c: Cli, mut words: Vec<Vec<u8>>) -> i32 needs { LibC, std.sys.Fs, std.sys.Stdio } {
+    if c.privdic is .None && c.nodefaultpriv {
+        words.clear()
+        return 1
+    }
+    let name: Vec<u8> = []
+    if c.privdic is .Some(p) {
+        name = p.clone()
+    } else {
+        name = cat([of(DICBASENAME), basename(c.dicname, '/')])
+    }
+    let path: Vec<u8> = []
+    if c.home is .Some(h) {
+        path = cat([h.clone(), b"/".to_vec(), name.clone()])
+    } else {
+        err(tr("error - missing HOME variable\n"))
+        return -1
+    }
+    let text: Vec<u8> = []
+    for w in words {
+        let t = c.io_to_ui(w)
+        text.push_bytes(hunspell.cstr(t))
+        text.push('\n')
+    }
+    let to = if exist(name) { name } else { path }
+    if !append_file(to, text) {
+        return 0
+    }
+    words.clear()
+    1
+}
+
+/// Whether some dictionary has `token`. `d` starts at the dictionary used last and stays at the one that has it.
+fn Cli.check(mut c: Cli, mut d: u64, token: [u8]) -> hunspell.Verdict needs { LibC, std.sys.Stdio } {
+    let last = hunspell.Verdict { ok: false, info: 0, root: [] }
+    for _i in 0..c.dics.len() {
+        let buf = c.io_to_dic(token, d)
+        hunspell.strrep(mut buf, APOS_ENTITY, b"'")
+        if c.checkapos && hunspell.find_char(buf, 39, 0) != hunspell.NPOS {
+            last.ok = false
+            return last
+        }
+        let utf = same(c.dic_enc[d], "UTF-8")
+        if !utf {
+            // 8-bit dictionaries need ASCII apostrophes
+            hunspell.strrep(mut buf, APOS_UTF8, b"'")
+        }
+        last = c.dics[d].check(buf)
+        c.show_trace(d)
+        if last.ok && !(c.warn && (last.info & hunspell.SPELL_WARN) != 0) {
+            return last
+        }
+        if utf && hunspell.has(buf, APOS_UTF8) {
+            // so do UTF-8 dictionaries without an input conversion
+            hunspell.strrep(mut buf, APOS_UTF8, b"'")
+            last = c.dics[d].check(buf)
+            c.show_trace(d)
+            if last.ok && !(c.warn && (last.info & hunspell.SPELL_WARN) != 0) {
+                return last
+            }
+        }
+        d += 1
+        if d == c.dics.len() {
+            d = 0
+        }
+    }
+    last.ok = false
+    last
+}
+
+fn secure_filename(name: [u8]) -> bool {
+    for c in name {
+        let plain = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !(plain || c == '.' || c == '-' || c == '_' || c == '/' || c == ' ' || c == '~') {
+            return false
+        }
+    }
+    true
+}
+
+fn sed_escape(text: [u8], special: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in text {
+        if hunspell.find_char(special, c, 0) != hunspell.NPOS {
+            out.push('\\')
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// `perror`: `what` and the system's reason on standard error.
+fn perror(what: [u8]) needs { LibC } {
+    let w = z(what)
+    LibC.perror(w)
+}
+
+/// The unpacked `content.xml` of an OpenDocument file.
+struct Unzipped {
+    dir: Vec<u8>
+    file: Vec<u8>
+}
+
+/// Unpacks the text of an OpenDocument file, broken into lines at paragraph ends.
+fn unzip_odf(name: [u8], strip_spans: bool) -> Unzipped needs { LibC, std.sys.Stdio, std.sys.Fs } fails { Exit } {
+    let dir = z(b"/tmp/hunspellXXXXXX")
+    if LibC.mkdtemp(mut dir) == 0 {
+        perror(tr("Can't create tmp dir"))
+        fail Exit { code: 1 }
+    }
+    dir.truncate(dir.len() - 1)
+    let rmdir = cat([b"rmdir \"".to_vec(), dir.clone(), b"\"".to_vec()])
+    if !secure_filename(name) {
+        err(fmt(tr("Can't open %s.\n"), [name.to_vec()]))
+        if system(rmdir) != 0 && strip_spans {
+            perror(b"temp dir delete failed")
+        }
+        fail Exit { code: 1 }
+    }
+    let spans = if strip_spans { b";s/<\\/\\?text:span[^>]*>//g".to_vec() } else { [] }
+    let file = cat([dir.clone(), b"/content.xml".to_vec()])
+    let cmd = cat([
+        b"unzip -p \"".to_vec(), file_operand(name), b"\" content.xml | sed ".to_vec(),
+        b"\"s/\\(<\\/text:p>\\|<\\/style:style>\\)\\(.\\)/\\1\\n\\2/g".to_vec(), spans, b"\" >".to_vec(), file.clone()
+    ])
+    if system(cmd) != 0 || !exist(file) {
+        perror(tr("Can't open inputfile"))
+        if system(rmdir) != 0 && strip_spans {
+            perror(b"temp dir delete failed")
+        }
+        fail Exit { code: 1 }
+    }
+    Unzipped { dir: dir, file: file }
+}
+
+/// A name that starts with `-` gets a `./` in front, so that it reads as a file name, not an option.
+fn file_operand(name: [u8]) -> Vec<u8> {
+    if name.len() > 0 && name[0] == '-' {
+        return cat([b"./".to_vec(), name.to_vec()])
+    }
+    name.to_vec()
+}
+
+fn remove_odf(u: Unzipped) needs { LibC, std.sys.Fs } {
+    let p = std.path.OsPath.from_bytes(u.file)
+    std.sys.Fs.remove_os(p) catch {
+        _ => perror(b"temp file delete failed")
+    }
+    let cmd = cat([b"rmdir \"".to_vec(), u.dir.clone(), b"\"".to_vec()])
+    if system(cmd) != 0 {
+        perror(b"temp dir delete failed")
+    }
+}
+
+fn is_zipped_odf(p: hunspell.parsers.Parser, extension: Option<Vec<u8>>) -> bool {
+    if p.kind == .Odf {
+        if extension is .Some(x) {
+            return x.len() == 0 || x[0] != 'f'
+        }
+    }
+    false
+}
+
+/// Where the tokens of a line stand, in the units reported to the user.
+struct Offsets {
+    byte: u64 = 0
+    char: u64 = 0
+}
+
+fn Offsets.at(mut o: Offsets, line: [u8], at: u64, utf8: bool) -> u64 {
+    let n = o.char
+    if utf8 {
+        for i in o.byte..at {
+            if !hunspell.is_cont(line[i]) {
+                n += 1
+            }
+        }
+    } else {
+        n = at
+    }
+    o.byte = at
+    o.char = n
+    n
+}
+
+/// Prints the ispell answer for a misspelled word.
+fn Cli.misses(mut c: Cli, token: [u8], list: Vec<Vec<u8>>, at: u64) needs { std.sys.Stdio } {
+    c.out.put(if list.len() == 0 { b"# " } else { b"& " })
+    c.out.put(token)
+    if list.len() > 0 {
+        let k = list.len()
+        c.out.put(of(" $k"))
+    }
+    c.out.put(of(" $at"))
+    let first = true
+    for w in list {
+        c.out.put(if first { b": " } else { b", " })
+        c.out.put(hunspell.cstr(w))
+        first = false
+    }
+    c.out.put(b"\n")
+}
+
+/// Prints `token` with each of `results`, or alone when there are none.
+fn Cli.answers(mut c: Cli, token: [u8], results: Vec<Vec<u8>>, d: u64) needs { LibC, std.sys.Stdio } {
+    let t = c.io_to_ui(token)
+    for r in results {
+        let x = c.dic_to_ui(r, d)
+        c.out.put(t)
+        c.out.put(b" ")
+        c.out.put(hunspell.cstr(x))
+        c.out.put(b"\n")
+    }
+    if results.len() == 0 {
+        c.out.put(t)
+        c.out.put(b"\n")
+    }
+    c.out.put(b"\n")
+}
+
+fn Cli.morph(mut c: Cli, token: [u8], d: u64) needs { LibC, std.sys.Stdio } {
+    let t = token.to_vec()
+    let r: Vec<Vec<u8>> = []
+    for round in 0..2 {
+        if round == 1 {
+            // once more without the full stop
+            if r.len() > 0 || t.len() == 0 || t[t.len() - 1] != '.' {
+                break
+            }
+            t.truncate(t.len() - 1)
+        }
+        let w = c.io_to_dic(t, d)
+        r = if c.mode == .Stem { c.dics[d].stem(w) } else { c.dics[d].analyze(w) }
+        c.show_trace(d)
+    }
+    c.answers(t, r, d)
+}
+
+/// Replaces a misspelled word by its first suggestion and reports it the way the mode asks.
+fn Cli.correct(mut c: Cli, mut p: hunspell.parsers.Parser, mut token: Vec<u8>, line: [u8], lineno: u64, d: u64)
+    needs { LibC, std.sys.Stdio } {
+    let w = c.io_to_dic(p.get_word(token), d)
+    let list = c.suggest(d, w)
+    let head = cat([c.file.clone(), of(":$lineno: Locate: ")])
+    if list.len() == 0 {
+        if c.mode == .Auto3 {
+            let t = c.io_to_ui(token)
+            c.out.put(cat([head, t, b"\n".to_vec()]))
+        }
+        return
+    }
+    let best = c.dic_to_io(list[0], d)
+    let orig = token.clone()
+    p.change_token(best)
+    // step over the replacement, which may be misspelled too
+    let _ = p.next_token(mut token)
+    if c.mode == .Auto2 {
+        let a = sed_escape(orig, b"\\/.*[]^$")
+        let b = sed_escape(best, b"\\/&")
+        c.out.put(cat([of("${lineno}s/"), a, b"/".to_vec(), b, b"/g; # ".to_vec(), line.to_vec(), b"\n".to_vec()]))
+        return
+    }
+    // conversions report errors as they run, so their order is the one a GCC build of upstream has
+    if c.mode == .Auto3 {
+        let s = c.dic_to_ui(list[0], d)
+        let o = c.io_to_ui(orig)
+        c.out.put(cat([head, o, b" | Try: ".to_vec(), s, b"\n".to_vec()]))
+        return
+    }
+    let o = c.io_to_ui(orig)
+    let m = fmt(tr("Line %d: %s -> "), [num(lineno), o])
+    if c.mode == .Auto {
+        err(m)
+        let s = c.dic_to_ui(list[0], d)
+        err(cat([s, b"\n".to_vec()]))
+    } else {
+        c.out.put(m)
+        let s = c.dic_to_ui(list[0], d)
+        c.out.put(cat([s, b"\n".to_vec()]))
+    }
+}
+
+/// Checks the lines of `input` and answers in the way `mode` asks. `name` is the file, if it is one.
+fn Cli.pipe(mut c: Cli, format: hunspell.parsers.Format, mut input: Lines, name: Option<Vec<u8>>)
+    needs { LibC, std.sys.Host } fails { Exit } {
+    let io_utf8 = false
+    if c.io_enc is .Some(e) {
+        io_utf8 = same(e, "UTF-8")
+    }
+    let prefix: Vec<u8> = []
+    let ext: Option<Vec<u8>> = .None
+    if name is .Some(f) {
+        ext = .Some(basename(f, '.'))
+        if c.multiple_files {
+            prefix = cat([f.clone(), b": ".to_vec()])
+        }
+    }
+    let p = c.get_parser(format, ext)
+    let odf: Option<Unzipped> = .None
+    if is_zipped_odf(p, ext) {
+        if name is .Some(f) {
+            let u = unzip_odf(f, true)?
+            let got = Lines.of_file(u.file)
+            if move got is .Some(l) {
+                input = l
+            }
+            odf = .Some(u)
+        }
+    }
+    if c.mode == .Normal {
+        c.out.put(tr("Hunspell "))
+        c.out.put(of(VERSION))
+        let v = c.dics[0].d.a.version.clone()
+        if v.len() > 0 {
+            c.out.put(b" - ")
+            c.out.put(v)
+        }
+        c.out.put(b"\n")
+    }
+    let raw: Vec<u8> = []
+    let token: Vec<u8> = []
+    let dicwords: Vec<Vec<u8>> = []
+    let lineno: u64 = 0
+    let terse = false
+    let verbose = false
+    let d: u64 = 0
+    while input.next(mut c.out, mut raw) {
+        let line = hunspell.cstr(raw)
+        lineno += 1
+        let bad = false
+        let pos: u64 = 0
+        if c.mode == .Pipe && line.len() > 0 {
+            let cmd = line[0]
+            let rest = line[1..line.len()]
+            let taken = true
+            if cmd == '%' {
+                terse = false
+                verbose = false
+            } else if cmd == '!' {
+                terse = true
+            } else if cmd == '`' {
+                verbose = true
+            } else if cmd == '+' {
+                p = c.get_parser(.Latex, .None)
+            } else if cmd == '-' {
+                p = c.get_parser(format, .None)
+            } else if cmd == '@' {
+                c.putdic(rest, d, b"")
+            } else if cmd == '*' {
+                dicwords.push(rest.to_vec())
+                c.putdic(rest, d, b"")
+            } else if cmd == '#' {
+                c.save_dicwords(mut dicwords)
+            } else if cmd == '^' {
+                pos = 1
+                taken = false
+            } else if cmd != '~' {
+                taken = false
+            }
+            if taken {
+                continue
+            }
+        }
+        p.put_line(line[pos..line.len()])
+        let offs = Offsets {}
+        let filtered = false
+        while p.next_token(mut token) {
+            if p.kind == .Odf {
+                token = p.get_word(token)
+            }
+            if token.len() > 0 && hunspell.find_char(token, '&', 0) != hunspell.NPOS {
+                hunspell.strrep(mut token, APOS_ENTITY, b"'")
+            }
+            match c.mode {
+                .BadWord => {
+                    if c.check(mut d, token).ok == c.printgood {
+                        c.out.put(prefix)
+                        c.out.put(token)
+                        c.out.put(b"\n")
+                    }
+                }
+                .WordFilter => {
+                    if c.check(mut d, token).ok == c.printgood {
+                        c.out.put(line)
+                        c.out.put(b"\n")
+                    }
+                    filtered = true
+                    break
+                }
+                .BadLine => {
+                    if !c.check(mut d, token).ok {
+                        bad = true
+                    }
+                }
+                .Auto0 | .Auto | .Auto2 | .Auto3 => {
+                    if !c.check(mut d, token).ok {
+                        c.correct(mut p, mut token, line, lineno, d)
+                    }
+                }
+                .Stem | .Analyze => c.morph(token, d)
+                .Suffix => {
+                    let w = c.io_to_dic(token, d)
+                    let list = c.dics[d].suffix_suggest(w)
+                    for s in list {
+                        let x = c.dic_to_ui(s, d)
+                        c.out.put(b"Suffix Suggestions are ")
+                        c.out.put(x)
+                        c.out.put(b" \n")
+                    }
+                }
+                .Trace => {
+                    let w = c.io_to_dic(token, d)
+                    c.dics[d].spell(w)
+                    c.show_trace(d)
+                }
+                .Pipe | .Normal => {
+                    let r = c.check(mut d, token)
+                    if !r.ok {
+                        let at = offs.at(line, p.tokenpos() + pos, io_utf8)
+                        let w = c.io_to_dic(token, d)
+                        let list = c.suggest(d, w)
+                        let shown = c.mode == .Pipe
+                        let answers: Vec<Vec<u8>> = []
+                        for s in list {
+                            answers.push(if shown { c.dic_to_io(s, d) } else { c.dic_to_ui(s, d) })
+                        }
+                        let t = if shown { token.clone() } else { c.io_to_ui(token) }
+                        c.misses(t, answers, at)
+                    } else if c.mode == .Pipe {
+                        if !terse && verbose {
+                            c.out.put(b"* ")
+                            c.out.put(token)
+                            c.out.put(b"\n")
+                        } else if !terse {
+                            c.out.put(b"*\n")
+                        }
+                    } else if (r.info & SPELL_COMPOUND) != 0 {
+                        c.out.put(b"-\n")
+                    } else if r.root.len() > 0 {
+                        let x = c.dic_to_ui(r.root, d)
+                        c.out.put(b"+ ")
+                        c.out.put(x)
+                        c.out.put(b"\n")
+                    } else {
+                        c.out.put(b"*\n")
+                    }
+                }
+            }
+        }
+        if filtered {
+            continue
+        }
+        if c.mode == .Auto {
+            c.out.put(p.line())
+            c.out.put(b"\n")
+        } else if c.mode == .BadLine {
+            if bad != c.printgood {
+                c.out.put(line)
+                c.out.put(b"\n")
+            }
+        } else if c.mode == .Pipe || c.mode == .Normal {
+            c.out.put(b"\n")
+        }
+    }
+    if odf is .Some(u) {
+        remove_odf(u)
+    }
+}
+
+/// `dir/name` + `ext` when that file is there, plain or compressed.
+fn exist2(dir: [u8], name: [u8], ext: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let b = dir.to_vec()
+    if dir.len() > 0 {
+        b.push('/')
+    }
+    b.push_bytes(name)
+    b.push_bytes(ext)
+    if exist(b) {
+        return .Some(b)
+    }
+    let hz = b.clone()
+    hz.push_bytes(b".hz")
+    if exist(hz) {
+        return .Some(b)
+    }
+    .None
+}
+
+/// The `dict-*` folders of a LibreOffice extensions folder, by name.
+fn list_dict_extensions(dir: [u8]) -> Vec<Vec<u8>> needs { LibC, std.sys.Fs } {
+    let r: Vec<Vec<u8>> = []
+    if read_dir(dir) is .Some(names) {
+        for n in names {
+            if hunspell.starts(n, b"dict-") {
+                let e = cat([dir.to_vec(), b"/".to_vec(), n.clone()])
+                let p = std.path.OsPath.from_bytes(e)
+                let is_dir = false
+                try {
+                    is_dir = std.sys.Fs.stat_follow_os(p)?.kind is .Dir
+                } catch {
+                    _ => ()
+                }
+                if is_dir {
+                    r.push(e)
+                }
+            }
+        }
+    }
+    r.sort()
+    r
+}
+
+/// Prints the dictionaries in `dir` on standard error.
+fn listdicpath(dir: [u8]) needs { LibC, std.sys.Stdio } {
+    let base = dir.to_vec()
+    if dir.len() > 0 {
+        base.push('/')
+    }
+    if read_dir(base) is .Some(names) {
+        for n in names {
+            if hunspell.starts(n, b"hyph_") {
+                continue
+            }
+            let k = n.len()
+            let cut: u64 = 0
+            if k > 4 && same(n[k - 4..k], ".dic") {
+                cut = 4
+            } else if k > 7 && same(n[k - 7..k], ".dic.hz") {
+                cut = 7
+            }
+            if cut > 0 {
+                err(cat([base.clone(), n[0..k - cut].to_vec(), b"\n".to_vec()]))
+            }
+        }
+    }
+}
+
+fn split_on(path: [u8], sep: u8) -> Vec<Vec<u8>> {
+    let r: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while from <= path.len() {
+        let end = std.num.min(hunspell.find_char(path, sep, from), path.len())
+        r.push(path[from..end].to_vec())
+        from = end + 1
+    }
+    r
+}
+
+fn search(path: [u8], name: [u8], ext: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    for dir in split_on(path, ':') {
+        let r = exist2(dir, name, ext)
+        if r is .Some(_) {
+            return r
+        }
+    }
+    .None
+}
+
+/// Adds each entry of the list `dirs`, once and in order.
+fn add_dirs(mut to: Vec<Vec<u8>>, dirs: [u8], suffix: [u8], absolute_only: bool) {
+    for d in split_on(dirs, ':') {
+        if d.len() > 0 && (!absolute_only || d[0] == '/') {
+            let e = d.clone()
+            e.push_bytes(suffix)
+            if !hunspell.list_has(to, e) {
+                to.push(e)
+            }
+        }
+    }
+}
+
+fn Cli.search_path(c: Cli) -> Vec<u8> needs { LibC, std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<Vec<u8>> = []
+    let sub = b"/hunspell"
+    if env("DICPATH") is .Some(p) {
+        add_dirs(mut dirs, p, b"", false)
+    }
+    let dh = env("XDG_DATA_HOME") ?? []
+    if dh.len() > 0 && dh[0] == '/' {
+        add_dirs(mut dirs, dh, sub, false)
+    } else if c.home is .Some(h) {
+        add_dirs(mut dirs, cat([h.clone(), b"/.local/share".to_vec()]), sub, false)
+    }
+    let dd = env("XDG_DATA_DIRS") ?? []
+    if dd.len() == 0 {
+        dd = b"/usr/local/share:/usr/share".to_vec()
+    }
+    add_dirs(mut dirs, dd, sub, true)
+    add_dirs(mut dirs, of(LIBDIR), b"", false)
+    if c.home is .Some(_) {
+        let first = dirs.len()
+        add_dirs(mut dirs, of(LODIR), b"", false)
+        let lo = dirs[first..dirs.len()].to_vec()
+        dirs.truncate(first)
+        for l in lo {
+            for x in list_dict_extensions(l) {
+                add_dirs(mut dirs, x, b"", false)
+            }
+        }
+    }
+    // the working directory, then names with a path of their own
+    let path = b".::".to_vec()
+    let sep = false
+    for d in dirs {
+        if sep {
+            path.push(':')
+        }
+        path.push_bytes(d)
+        sep = true
+    }
+    path
+}
+
+/// The dictionary name from the environment.
+fn default_dicname() -> Vec<u8> needs { std.sys.Env } {
+    if env("DICTIONARY") is .Some(v) {
+        return v.clone()
+    }
+    for t in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let v = env(t) ?? []
+        if v.len() > 0 {
+            let n = std.num.min(hunspell.find_char(v, '.', 0), v.len())
+            n = std.num.min(hunspell.find_char(v, '@', 0), n)
+            v.truncate(n)
+            if same(v, "C") || same(v, "POSIX") {
+                break
+            }
+            return v
+        }
+    }
+    b"en_US".to_vec()
+}
+
+/// Loads the dictionaries of the comma separated list `names`.
+fn Cli.load(mut c: Cli, names: [u8], path: [u8], key: [u8], show: bool)
+    needs { LibC, std.sys.Fs, std.sys.Stdio } fails { Exit } {
+    let first = true
+    for n in split_on(names, ',') {
+        let name = n.clone()
+        let aff = search(path, name, b".aff")
+        let dic = search(path, name, b".dic")
+        let both = false
+        if aff is .Some(a) {
+            if dic is .Some(b) {
+                both = true
+                if first {
+                    c.dicname = name.clone()
+                }
+                if c.dics.len() < DMAX {
+                    if show && first {
+                        err(fmt(tr("LOADED DICTIONARY:\n%s\n%s\n"), [a.clone(), b.clone()]))
+                    }
+                    let h = hunspell.Hunspell.new(a, b, key)
+                    c.dic_enc.push(h.d.a.encoding_name().to_vec())
+                    c.dics.push(h)
+                    if show && !first {
+                        err(fmt(tr("LOADED DICTIONARY:\n%s\n%s\n"), [a.clone(), b.clone()]))
+                    }
+                } else {
+                    err(fmt(tr("error - %s exceeds dictionary limit.\n"), [name.clone()]))
+                }
+            }
+        }
+        if !both {
+            if first {
+                err(fmt(tr("Can't open affix or dictionary files for dictionary named \"%s\".\n"), [name]))
+                fail Exit { code: 1 }
+            }
+            if dic is .Some(b) {
+                let last = c.dics.len() - 1
+                c.dics[last].add_dic(b, b"")
+            }
+        }
+        first = false
+    }
+}
+
+fn Cli.load_personal(mut c: Cli) needs { LibC, std.sys.Fs, std.sys.Stdio } {
+    let own = cat([of(DICBASENAME), basename(c.dicname, '/')])
+    let named: Vec<u8> = []
+    let has_named = false
+    if c.privdic is .Some(p) {
+        named = p.clone()
+        has_named = true
+    }
+    let home: Vec<u8> = []
+    let has_home = false
+    if c.home is .Some(h) {
+        home = cat([h.clone(), b"/".to_vec()])
+        has_home = true
+    }
+    if has_home {
+        if !c.nodefaultpriv {
+            c.load_privdic(cat([home.clone(), own.clone()]))
+        }
+        if has_named {
+            c.load_privdic(cat([home, named.clone()]))
+        } else if !c.nodefaultpriv {
+            c.load_privdic(own)
+        }
+    }
+    if has_named {
+        c.load_privdic(named)
+    }
+}
+
+fn cant_open(name: [u8]) -> Exit needs { LibC, std.sys.Stdio } {
+    err(fmt(tr("Can't open %s.\n"), [name.to_vec()]))
+    Exit { code: 1 }
+}
+
+fn Cli.run(mut c: Cli) needs { LibC, Curses, std.sys.Host } fails { Exit } {
+    let args = argv()
+    c.home = env("HOME")
+    let format: hunspell.parsers.Format = .Text
+    let names: Option<Vec<u8>> = .None
+    let key: Vec<u8> = []
+    let show = false
+    let files = args.len()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if (same(a, "-d") || same(a, "-p") || same(a, "-i") || same(a, "-P")) {
+            if i == args.len() {
+                break
+            }
+            let v = args[i].clone()
+            i += 1
+            if a[1] == 'd' {
+                names = .Some(v)
+            } else if a[1] == 'p' {
+                c.privdic = .Some(v)
+            } else if a[1] == 'i' {
+                c.io_enc = .Some(v)
+            } else {
+                key = v
+            }
+        } else if same(a, "-h") || same(a, "--help") {
+            usage()
+            return
+        } else if same(a, "-vv") || same(a, "-v") || same(a, "--version") {
+            c.version(!same(a, "-vv"))
+            return
+        } else if same(a, "-a") {
+            c.mode = .Pipe
+        } else if same(a, "-l") {
+            c.mode = .BadWord
+        } else if same(a, "--trace") {
+            c.trace = true
+        } else if same(a, "--no-default-personal") {
+            c.nodefaultpriv = true
+        } else if same(a, "--check-url") {
+            c.checkurl = true
+        } else if same(a, "--check-apostrophe") {
+            c.checkapos = true
+        } else if same(a, "-G") {
+            c.printgood = true
+        } else if same(a, "-D") {
+            show = true
+        } else if same(a, "-r") {
+            c.warn = true
+        } else if same(a, "-t") {
+            format = .Latex
+        } else if same(a, "-n") {
+            format = .Man
+        } else if same(a, "-H") {
+            format = .Html
+        } else if same(a, "-X") {
+            format = .Xml
+        } else if same(a, "-O") {
+            format = .Odf
+        } else if same(a, "-1") {
+            format = .First
+        } else if same(a, "--") {
+            files = i
+            break
+        } else if a.len() > 0 && a[0] != '-' {
+            files = i - 1
+            break
+        } else if c.mode != .Pipe {
+            // ispell gives these letters other meanings, so -a keeps precedence
+            if same(a, "-m") {
+                c.mode = .Analyze
+            } else if same(a, "-s") {
+                c.mode = .Stem
+            } else if same(a, "-S") {
+                c.mode = .Suffix
+            } else if same(a, "-w") {
+                c.mode = .WordFilter
+            } else if same(a, "-L") {
+                c.mode = .BadLine
+            } else if same(a, "-u") {
+                c.mode = .Auto0
+            } else if same(a, "-U") {
+                c.mode = .Auto
+            } else if same(a, "-u2") {
+                c.mode = .Auto2
+            } else if same(a, "-u3") {
+                c.mode = .Auto3
+            }
+        }
+    }
+    let has_files = files < args.len()
+    if has_files && !exist(args[files]) {
+        fail cant_open(args[files])
+    }
+    c.multiple_files = args.len() > files + 1
+    if c.printgood && c.mode == .Normal {
+        c.mode = .BadWord
+    }
+    if c.trace && c.mode == .Normal {
+        c.mode = .Trace
+    }
+    let list = if names is .Some(n) { n.clone() } else { default_dicname() }
+    let path = c.search_path()
+    if show {
+        err(fmt(tr("SEARCH PATH:\n%s\n"), [path.clone()]))
+        err(tr("AVAILABLE DICTIONARIES (path is not mandatory for -d option):\n"))
+        for dir in split_on(path, ':') {
+            listdicpath(dir)
+        }
+    }
+    if c.privdic is .None {
+        c.privdic = env("WORDLIST")
+    }
+    c.load(list, path, key, show)?
+    if show && !has_files {
+        return
+    }
+    if c.trace {
+        for k in 0..c.dics.len() {
+            c.dics[k].st.tr.listening = true
+        }
+    }
+    c.load_personal()
+    if c.mode == .Pipe {
+        c.out.put(pipe_heading())
+    }
+    if !has_files {
+        let input = Lines.of_stdin()
+        c.pipe(format, mut input, .None)?
+        return
+    }
+    let screen = c.mode == .Normal
+    if screen {
+        c.out.flush()
+        c.win = start_screen()
+    }
+    for k in files..args.len() {
+        let name = args[k].clone()
+        if !exist(name) {
+            let e = cant_open(name)
+            if screen {
+                Curses.endwin()
+            }
+            fail e
+        }
+        c.modified = false
+        if screen {
+            c.interactive(name, format)?
+        } else {
+            c.file = name.clone()
+            let got = Lines.of_file(name)
+            if move got is .Some(l) {
+                c.pipe(format, mut l, .Some(name))?
+            }
+        }
+    }
+    if screen {
+        end_screen(c.win)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { LibC, Curses } {
+        let c = Cli { out: Out {}, conv: Converters {}, ui_enc: start_locale(), file: b"(null)".to_vec() }
+        let code: u8 = try {
+            c.run()?
+            0
+        } catch {
+            Exit { code } => code
+        }
+        c.out.flush()
+        code
+    }
+}

@@ -1,0 +1,16 @@
+Package {
+    name: "hunspell"
+    version: "1.7.6"
+    entry: "hunspell.cli.main"
+    ffi: Ffi {
+        symbols: [
+            // libc: locale, character sets, message catalogues, directory order, shell commands
+            "setlocale", "nl_langinfo", "gettext", "textdomain", "strlen", "malloc", "free", "memcpy",
+            "iconv_open", "iconv", "iconv_close", "opendir", "readdir", "closedir", "mkdtemp", "system", "perror",
+            // ncurses: the interactive screen
+            "initscr", "endwin", "cbreak", "noecho", "echo", "nonl", "intrflush", "wclear", "wrefresh", "wmove",
+            "waddnstr", "wattr_on", "wattr_off", "wgetch", "wgetnstr", "getmaxx", "getmaxy"
+        ]
+        linux: Link { libs: ["ncursesw", "tinfo"] }
+    }
+}

@@ -1,0 +1,63 @@
+// The help and version texts of the `hunspell` command.
+namespace hunspell.cli
+
+const USAGE: [str; 35] = [
+    "Usage: hunspell [OPTION]... [FILE]...\n",
+    "Check spelling of each FILE. Without FILE, check standard input.\n\n",
+    "  -1\t\tcheck only first field in lines (delimiter = tabulator)\n",
+    "  -a\t\tIspell's pipe interface\n",
+    "  --check-url\tcheck URLs, e-mail addresses and directory paths\n",
+    "  --check-apostrophe\tcheck Unicode typographic apostrophe\n",
+    "  -d d[,d2,...]\tuse d (d2 etc.) dictionaries\n",
+    "  -D\t\tshow available dictionaries\n",
+    "  -G\t\tprint only correct words or lines\n",
+    "  -h, --help\tdisplay this help and exit\n",
+    "  -H\t\tHTML input file format\n",
+    "  -i enc\tinput encoding\n",
+    "  -l\t\tprint misspelled words\n",
+    "  -L\t\tprint lines with misspelled words\n",
+    "  -m \t\tanalyze the words of the input text\n",
+    "  -n\t\tnroff/troff input file format\n",
+    "  -O\t\tOpenDocument (ODF or Flat ODF) input file format\n",
+    "  -p dict\tset dict custom dictionary\n",
+    "  --no-default-personal\n\t\tdon't use the default personal dictionary\n",
+    "  -r\t\twarn of the potential mistakes (rare words)\n",
+    "  -P password\tset password for encrypted dictionaries\n",
+    "  -s \t\tstem the words of the input text\n",
+    "  -S \t\tsuffix words of the input text\n",
+    "  -t\t\tTeX/LaTeX input file format\n",
+    "  --trace\treport how each input word was decided\n",
+    "  -u\t\tprint the line number, misspelled word and first suggestion\n",
+    "  -U\t\tprint the input text with each misspelled word replaced by its\n\t\tfirst suggestion\n",
+    "  -u2\t\tprint the replacements that -U would make, as a sed script\n",
+    "  -u3\t\tprint the file name and line number with each misspelled word\n",
+    "  -v, --version\tprint version number\n",
+    "  -vv\t\tprint Ispell compatible version number\n",
+    "  -w\t\tprint misspelled words (= lines) from one word/line input.\n",
+    "  -X\t\tXML input file format\n\n",
+    "Example: hunspell -d en_US file.txt    # interactive spelling\n         hunspell -i utf-8 file.txt    # check UTF-8 encoded file\n         hunspell -l *.odt             # print misspelled words of ODF files\n\n         # Quick fix of ODF documents by personal dictionary creation\n\n         # 1 Make a reduced list from misspelled and unknown words:\n\n         hunspell -l *.odt | sort | uniq >words\n\n         # 2 Delete misspelled words of the file by a text editor.\n         # 3 Use this personal dictionary to fix the deleted words:\n\n         hunspell -p words *.odt\n\n",
+    "Bug reports: http://hunspell.github.io/\n"
+]
+
+const COPYRIGHT: str = "\nCopyright (C) 2002-2022 László Németh. License: MPL/GPL/LGPL.\n\nBased on OpenOffice.org's Myspell library.\nMyspell's copyright (C) Kevin Hendricks, 2001-2002, License: BSD.\n\n"
+const NO_WARRANTY: str = "This is free software; see the source for copying conditions.  There is NO\nwarranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE,\nto the extent permitted by law.\n"
+
+fn usage() needs { LibC, std.sys.Stdio } {
+    for u in USAGE {
+        err(tr(u))
+    }
+}
+
+/// The line ispell clients look for.
+fn pipe_heading() -> Vec<u8> {
+    of("@(#) International Ispell Version 3.2.06 (but really Hunspell $VERSION)\n")
+}
+
+fn Cli.version(mut c: Cli, long: bool) needs { LibC, std.sys.Stdio } {
+    c.out.put(pipe_heading())
+    c.out.put(b"\n")
+    if long {
+        c.out.put(tr(COPYRIGHT))
+        c.out.put(tr(NO_WARRANTY))
+    }
+}

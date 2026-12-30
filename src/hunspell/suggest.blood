@@ -1,0 +1,1479 @@
+// Port of Hunspell 1.7.6 src/hunspell/suggestmgr.cxx.
+// Upstream has an 8-bit and a UTF-16 version of every edit. Here a word is a list of u16 units (bytes or
+// BMP code points) and one version serves both.
+namespace hunspell
+
+pub const MAXSUGGESTION: u64 = 15
+pub const SPELL_COMPOUND: u32 = 1
+pub const SPELL_BEST_SUG: u32 = 256
+pub const TIMELIMIT_GLOBAL_NS: i64 = 250000000
+pub const TIMELIMIT_SUGGESTION_NS: i64 = 100000000
+const MINTIMER: i32 = 100
+const MAXPLUSTIMER: i32 = 100
+const MAX_ROOTS: u64 = 100
+const MAX_WORDS: u64 = 100
+const MAX_GUESS: u64 = 200
+const MAXPHONSUGS: u64 = 2
+const MAX_CHAR_DISTANCE: u64 = 4
+const NGRAM_LONGER_WORSE: u8 = 1
+const NGRAM_ANY_MISMATCH: u8 = 2
+const NGRAM_WEIGHTED: u8 = 8
+const VLINE: u16 = 124
+const STAR: u16 = 42
+
+/// The settings of `SuggestMgr`.
+pub struct Sug {
+    ckey: Vec<u16> = []
+    ctry: Vec<u16> = []
+    nosplitsugs: bool = false
+    maxngramsugs: u64 = 4
+    maxcpdsugs: u64 = 3
+    // latin letters or a dash among the TRY characters
+    dashes: bool = false
+}
+
+pub fn Sug.new(a: AffixMgr) -> Sug {
+    let s = Sug { nosplitsugs: a.nosplitsugs }
+    if a.maxngramsugs >= 0 {
+        s.maxngramsugs = a.maxngramsugs.to_u64()
+    }
+    if a.maxcpdsugs >= 0 {
+        s.maxcpdsugs = a.maxcpdsugs.to_u64()
+    }
+    if to_units(a.utf8, mut s.ckey, a.keystring) == -1 {
+        s.ckey.clear()
+    }
+    if to_units(a.utf8, mut s.ctry, a.trystring) == -1 {
+        s.ctry.clear()
+    }
+    s.dashes = has(a.trystring, b"-") || has(a.trystring, b"a")
+    s
+}
+
+/// Splits `src` into bytes or code points; -1 when it goes beyond the BMP.
+fn to_units(utf8: bool, mut dest: Vec<u16>, src: [u8]) -> i64 {
+    if utf8 {
+        return u8_u16(mut dest, src)
+    }
+    dest.clear()
+    dest.reserve(src.len())
+    for c in src {
+        dest.push(c.to_u16())
+    }
+    src.len().to_i64()
+}
+
+fn from_units(utf8: bool, mut dest: Vec<u8>, src: [u16]) {
+    if utf8 {
+        u16_u8(mut dest, src)
+    } else {
+        dest.clear()
+        for c in src {
+            dest.push(c.to_u8())
+        }
+    }
+}
+
+fn allsmall_units(utf8: bool, mut u: Vec<u16>, cs: u64, langnum: i32) {
+    if utf8 {
+        mkallsmall_utf(mut u, langnum)
+    } else {
+        for i in 0..u.len() {
+            u[i] = cs_lower(cs, u[i].to_u8()).to_u16()
+        }
+    }
+}
+
+/// A budget of checks that is renewed while time is left.
+struct Timer {
+    left: i32
+    start: i64
+}
+
+/// One `suggest` call: what its candidates are checked against and what was found.
+struct Hunt {
+    cpd: u8 = 0
+    info: u32 = 0
+    cand: Vec<u8> = []
+}
+
+fn St.sug_over(st: St) -> bool {
+    now() - st.sug_start > TIMELIMIT_SUGGESTION_NS
+}
+
+/// Adds the candidate units when they spell a new word.
+fn AffixMgr.try_units(a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, mut h: Hunt, u: [u16]) {
+    let c = std.mem.take(mut h.cand)
+    from_units(a.utf8, mut c, u)
+    a.testsug(mut st, mut w, c, mut h)
+    h.cand = c
+}
+
+fn AffixMgr.testsug(a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, cand: [u8], mut h: Hunt) {
+    if w.len() == MAXSUGGESTION || list_has(w, cand) {
+        return
+    }
+    let r = a.sug_checkword(mut st, cand, h.cpd)
+    if r != 0 {
+        if h.cpd == 0 && r >= 2 {
+            h.info |= SPELL_COMPOUND
+        }
+        w.push(cand.to_vec())
+    }
+}
+
+/// `testsug` with a timer; false once the time is up.
+fn AffixMgr.timed_units(
+    a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, mut h: Hunt, u: [u16], mut t: Timer,
+) -> bool {
+    if w.len() == MAXSUGGESTION {
+        return true
+    }
+    let c = std.mem.take(mut h.cand)
+    from_units(a.utf8, mut c, u)
+    if !list_has(w, c) {
+        let r = a.timed_checkword(mut st, c, h.cpd, mut t)
+        if r != 0 {
+            if h.cpd == 0 && r >= 2 {
+                h.info |= SPELL_COMPOUND
+            }
+            w.push(c.clone())
+        }
+    }
+    h.cand = c
+    t.left != 0
+}
+
+fn AffixMgr.timed_checkword(a: AffixMgr, mut st: St, word: [u8], cpd: u8, mut t: Timer) -> u8 {
+    if st.sug_over() {
+        return 0
+    }
+    t.left -= 1
+    if t.left == 0 {
+        if now() - t.start > TIMELIMIT_NS {
+            return 0
+        }
+        t.left = MAXPLUSTIMER
+    }
+    a.sug_check(mut st, word, cpd)
+}
+
+/// `SuggestMgr::checkword`: 0 for a bad word, 2 or 3 for one with the compound flag, else 1.
+pub fn AffixMgr.sug_checkword(a: AffixMgr, mut st: St, word: [u8], cpd: u8) -> u8 {
+    if st.sug_over() { 0 } else { a.sug_check(mut st, word, cpd) }
+}
+
+fn St.clear_rwords(mut st: St) {
+    for i in 0..st.rwords.len() {
+        st.rwords[i] = NONE
+    }
+}
+
+fn AffixMgr.sug_check(a: AffixMgr, mut st: St, word: [u8], cpd: u8) -> u8 {
+    let n = word.len()
+    if cpd >= 1 {
+        if a.get_compound() {
+            st.clear_rwords()
+            let info = if cpd == 1 { SPELL_COMPOUND_2 } else { 0u32 }
+            if a.compound_check(mut st, word, Cpd { is_sug: true, info: info }) != NONE {
+                let h2 = a.lookup(word)
+                if h2 == NONE || !(a.hf(h2, a.forbiddenword) || a.hf(h2, a.nosuggest)) {
+                    return 3
+                }
+            }
+        }
+        return 0
+    }
+    let nosuffix: u8 = 0
+    let rv = a.lookup(word)
+    if rv != NONE {
+        if a.hf(rv, a.forbiddenword) || a.hf(rv, a.nosuggest) || a.hf(rv, a.substandard) {
+            return 0
+        }
+        while rv != NONE && (a.hf(rv, a.needaffix) || a.hf(rv, ONLYUPCASEFLAG) || a.hf(rv, a.onlyincompound)) {
+            rv = a.store.homonym(rv)
+        }
+    } else {
+        rv = a.prefix_check(mut st, word, 0, n, IN_CPD_NOT, 0, 0)
+    }
+    if rv != NONE {
+        nosuffix = 1
+    } else {
+        rv = a.suffix_check(mut st, word, 0, n, 0, NONE, 0, 0, IN_CPD_NOT, 0)
+    }
+    if rv == NONE && a.havecontclass {
+        rv = a.suffix_check_twosfx(mut st, word, 0, n, 0, NONE, 0)
+        if rv == NONE {
+            rv = a.prefix_check_twosfx(mut st, word, 0, n, IN_CPD_NOT, 0)
+        }
+    }
+    if rv == NONE || a.banned(rv, true) || a.hf(rv, a.nosuggest) || a.hf(rv, a.onlyincompound) {
+        return 0
+    }
+    if a.need(rv, a.compoundflag) { 2 + nosuffix } else { 1 }
+}
+
+fn AffixMgr.check_forbidden(a: AffixMgr, mut st: St, word: [u8]) -> bool {
+    let n = word.len()
+    let rv = a.lookup(word)
+    if rv != NONE && (a.hf(rv, a.needaffix) || a.hf(rv, a.onlyincompound)) {
+        rv = NONE
+    }
+    if a.prefix_check(mut st, word, 0, n, IN_CPD_BEGIN, 0, 0) == NONE {
+        rv = a.suffix_check(mut st, word, 0, n, 0, NONE, 0, 0, IN_CPD_NOT, 0)
+    }
+    rv != NONE && a.hf(rv, a.forbiddenword)
+}
+
+/// Adds suggestions for `w0` to `slst`; true when one of them is good: from REP, `ph:` or a dictionary
+/// word pair. `onlycmpd` is set when they are probably bad ones. With `simple`, it only tells whether a
+/// form without compounding exists.
+pub fn Dict.suggest(
+    d: Dict, mut st: St, mut slst: Vec<Vec<u8>>, w0: [u8], mut onlycmpd: bool, simple: bool,
+) -> bool {
+    let a = d.a
+    let g = d.sug
+    let word = w0.to_vec()
+    let norig = slst.len()
+    let old: u64 = 0
+    let good = false
+    if a.complexprefixes {
+        reverse_by(a.utf8, mut word)
+    }
+    st.sug_start = now()
+    let u: Vec<u16> = []
+    if to_units(a.utf8, mut u, word) == -1 {
+        return false
+    }
+    let stop = false
+    let h = Hunt {}
+    // without compounding, then with 2 words, then with 3 or more
+    for cpd in 0u8..3u8 {
+        if stop {
+            break
+        }
+        h.cpd = cpd
+        if cpd > 0 {
+            old = slst.len()
+        }
+        // html -> HTML
+        if slst.len() < MAXSUGGESTION {
+            let i = slst.len()
+            a.capchars(mut st, mut slst, u, mut h)
+            if slst.len() > i {
+                good = true
+            }
+        }
+        for stage in 0u8..10u8 {
+            if slst.len() < MAXSUGGESTION && (cpd == 0 || slst.len() < old + g.maxcpdsugs) {
+                match stage {
+                    0 => {
+                        let i = slst.len()
+                        a.replchars(mut st, mut slst, word, mut h)
+                        if slst.len() > i {
+                            good = true
+                            if (h.info & SPELL_BEST_SUG) != 0 {
+                                return true
+                            }
+                        }
+                    }
+                    1 => a.mapchars(mut st, mut slst, word, mut h)
+                    2 => a.swapchar(mut st, mut slst, u, mut h)
+                    3 => a.longswapchar(mut st, mut slst, u, mut h)
+                    4 => a.badcharkey(mut st, mut slst, u, mut h, g)
+                    5 => a.extrachar(mut st, mut slst, u, mut h)
+                    6 => a.forgotchar(mut st, mut slst, u, mut h, g)
+                    7 => a.movechar(mut st, mut slst, u, mut h)
+                    8 => a.badchar(mut st, mut slst, u, mut h, g)
+                    _ => a.doubletwochars(mut st, mut slst, u, mut h)
+                }
+            }
+            if st.sug_over() {
+                return good
+            }
+            if simple && slst.len() > 0 {
+                return true
+            }
+            // only suggest compound words when no other ~good suggestion
+            if stage == 1 && cpd == 0 && slst.len() > norig {
+                stop = true
+            }
+        }
+        // dictionary word pairs have top priority, whatever NOSPLITSUGS says
+        if cpd == 0 || (!g.nosplitsugs && slst.len() < old + g.maxcpdsugs) {
+            good = a.twowords(mut st, mut slst, word, good, mut h, g)
+            if (h.info & SPELL_BEST_SUG) != 0 {
+                return true
+            }
+        }
+        if st.sug_over() {
+            return good
+        }
+        if simple {
+            return slst.len() > 0
+        }
+        if cpd == 1 && (slst.len() > old || (h.info & SPELL_COMPOUND) != 0) {
+            stop = true
+        }
+    }
+    if !stop && slst.len() > 0 {
+        onlycmpd = true
+    }
+    good
+}
+
+fn AffixMgr.capchars(a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, u: Vec<u16>, mut h: Hunt) {
+    let c = u.clone()
+    if a.utf8 {
+        mkallcap_utf(mut c, a.langnum)
+    } else {
+        for i in 0..c.len() {
+            c[i] = cs_upper(a.cs, c[i].to_u8()).to_u16()
+        }
+    }
+    a.try_units(mut st, mut w, mut h, c)
+}
+
+/// A wrong character from a set of related ones (MAP).
+fn AffixMgr.mapchars(a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, word: [u8], mut h: Hunt) {
+    if word.len() < 2 || a.maptable.len() == 0 {
+        return
+    }
+    let t = Timer { left: MINTIMER, start: now() }
+    let c: Vec<u8> = []
+    a.map_related(mut st, mut w, word, mut c, 0, h.cpd, mut t, 0)
+}
+
+fn AffixMgr.map_related(
+    a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, word: [u8], mut cand: Vec<u8>, wn: u64, cpd: u8, mut t: Timer,
+    depth: i32,
+) {
+    if word.len() == wn {
+        if !eq(cand, word) && !list_has(w, cand) && a.timed_checkword(mut st, cand, cpd, mut t) != 0
+            && w.len() < MAXSUGGESTION
+        {
+            w.push(cand.clone())
+        }
+        return
+    }
+    if depth > 16128 {
+        t.left = 0
+        return
+    }
+    let in_map = false
+    for set in a.maptable {
+        for m in set {
+            if m.len() == 0 || !starts(word[wn..word.len()], m) {
+                continue
+            }
+            in_map = true
+            let cn = cand.len()
+            for r in set {
+                cand.truncate(cn)
+                cand.push_bytes(r)
+                a.map_related(mut st, mut w, word, mut cand, wn + m.len(), cpd, mut t, depth + 1)
+                if t.left == 0 {
+                    return
+                }
+                if st.sug_over() {
+                    t.left = 0
+                    return
+                }
+            }
+        }
+    }
+    if !in_map {
+        cand.push(word[wn])
+        a.map_related(mut st, mut w, word, mut cand, wn + 1, cpd, mut t, depth + 1)
+    }
+}
+
+/// A typical fault that differs by more than one letter (REP).
+fn AffixMgr.replchars(a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, word: [u8], mut h: Hunt) {
+    let n = word.len()
+    if n < 2 {
+        return
+    }
+    let start = now()
+    let cand: Vec<u8> = []
+    for e in a.dics[0].reptable {
+        let r = find_from(word, e.pattern, 0)
+        while r != NPOS {
+            if now() - start > TIMELIMIT_SUGGESTION_NS {
+                return
+            }
+            let end = r + e.pattern.len()
+            let ty: u64 = if r == 0 { 1 } else { 0 }
+            if end == n {
+                ty += 2
+            }
+            while ty != 0 && e.out[ty].len() == 0 {
+                ty = if ty == 2 && r != 0 { 0 } else { ty - 1 }
+            }
+            if e.out[ty].len() > 0 {
+                assign(mut cand, word[0..r])
+                cand.push_bytes(e.out[ty])
+                cand.push_bytes(word[end..n])
+                let oldns = w.len()
+                a.testsug(mut st, mut w, cand, mut h)
+                if oldns < w.len() {
+                    // REP suggestions are the best: no other type is searched
+                    h.info |= SPELL_BEST_SUG
+                }
+                // suggestions with a space: check the words one by one
+                let prev: u64 = 0
+                let sp = find_char(cand, ' ', 0)
+                while sp != NPOS {
+                    if a.sug_checkword(mut st, cand[prev..sp], 0) != 0 {
+                        oldns = w.len()
+                        a.testsug(mut st, mut w, cand[sp + 1..cand.len()], mut h)
+                        if oldns < w.len() {
+                            w[w.len() - 1] = cand.clone()
+                        }
+                    }
+                    prev = sp + 1
+                    sp = find_char(cand, ' ', prev)
+                }
+            }
+            r = find_from(word, e.pattern, r + 1)
+        }
+    }
+}
+
+/// Two characters doubled: vacation -> vacacation.
+fn AffixMgr.doubletwochars(a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, u: Vec<u16>, mut h: Hunt) {
+    let n = u.len()
+    if n < 5 {
+        return
+    }
+    let state = 0i32
+    for i in 2..n {
+        if u[i] == u[i - 2] {
+            state += 1
+            if state == 3 || (state == 2 && i >= 4) {
+                let c = u[0..i - 1].to_vec()
+                for k in i + 1..n {
+                    c.push(u[k])
+                }
+                a.try_units(mut st, mut w, mut h, c)
+                state = 0
+            }
+        } else {
+            state = 0
+        }
+    }
+}
+
+/// A wrong key: the letter case, or a neighbour on the keyboard (KEY).
+fn AffixMgr.badcharkey(a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, u: Vec<u16>, mut h: Hunt, g: Sug) {
+    let c = u.clone()
+    let n = g.ckey.len()
+    // upstream's constant has its two bytes swapped, so in UTF-8 the separator counts as a key
+    let sep: u16 = if a.utf8 { VLINE << 8 } else { VLINE }
+    for i in 0..c.len() {
+        let x = u[i]
+        c[i] = if a.utf8 { uni_upper(x, 1) } else { cs_upper(a.cs, x.to_u8()).to_u16() }
+        if c[i] != x {
+            a.try_units(mut st, mut w, mut h, c)
+            c[i] = x
+        }
+        for loc in 0..n {
+            if g.ckey[loc] != x {
+                continue
+            }
+            if st.sug_over() {
+                return
+            }
+            if loc > 0 && g.ckey[loc - 1] != sep {
+                c[i] = g.ckey[loc - 1]
+                a.try_units(mut st, mut w, mut h, c)
+            }
+            if loc + 1 < n && g.ckey[loc + 1] != sep {
+                c[i] = g.ckey[loc + 1]
+                a.try_units(mut st, mut w, mut h, c)
+            }
+        }
+        c[i] = x
+    }
+}
+
+/// A wrong character in place of a TRY one.
+fn AffixMgr.badchar(a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, u: Vec<u16>, mut h: Hunt, g: Sug) {
+    let c = u.clone()
+    let t = Timer { left: MINTIMER, start: now() }
+    let n = c.len()
+    for x in g.ctry {
+        for k in 0..n {
+            let i = n - 1 - k
+            let old = c[i]
+            if x == old {
+                continue
+            }
+            c[i] = x
+            if !a.timed_units(mut st, mut w, mut h, c, mut t) {
+                return
+            }
+            c[i] = old
+        }
+    }
+}
+
+/// An extra character.
+fn AffixMgr.extrachar(a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, u: Vec<u16>, mut h: Hunt) {
+    let n = u.len()
+    if n < 2 {
+        return
+    }
+    let c = u.clone()
+    // `c` lacks the character at `i`, from the last one down
+    c.truncate(n - 1)
+    let i = n - 1
+    while true {
+        a.try_units(mut st, mut w, mut h, c)
+        if i == 0 {
+            break
+        }
+        i -= 1
+        c[i] = u[i + 1]
+    }
+}
+
+/// A missing TRY character.
+fn AffixMgr.forgotchar(a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, u: Vec<u16>, mut h: Hunt, g: Sug) {
+    let n = u.len()
+    let t = Timer { left: MINTIMER, start: now() }
+    let c = u.clone()
+    c.push(0)
+    for x in g.ctry {
+        // `c` is `u` with `x` before position `i`, from the end down
+        for k in 0..n {
+            c[k] = u[k]
+        }
+        c[n] = x
+        let i = n
+        while true {
+            if !a.timed_units(mut st, mut w, mut h, c, mut t) {
+                return
+            }
+            if i == 0 {
+                break
+            }
+            i -= 1
+            c[i + 1] = u[i]
+            c[i] = x
+        }
+    }
+}
+
+fn units_len(utf8: bool, s: [u8]) -> i64 {
+    if utf8 {
+        let u: Vec<u16> = []
+        return u8_u16(mut u, s)
+    }
+    s.len().to_i64()
+}
+
+/// Two words run together. Gives whether there is a good suggestion now or was one before.
+fn AffixMgr.twowords(
+    a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, word: [u8], good0: bool, mut h: Hunt, g: Sug,
+) -> bool {
+    let n = word.len()
+    let good = good0
+    if n < 3 {
+        return false
+    }
+    let forbidden = a.langnum == LANG_HU && a.check_forbidden(mut st, word)
+    // the word with one more byte, which moves right: b[p] stands between the two parts
+    let b: Vec<u8> = [0]
+    b.push_bytes(word)
+    let p: u64 = 1
+    while p < n {
+        b[p - 1] = b[p]
+        // go to the end of the UTF-8 character
+        while a.utf8 && p < n && is_cont(b[p + 1]) {
+            b[p] = b[p + 1]
+            p += 1
+        }
+        if p == n {
+            break
+        }
+        // word pairs that the dictionary lists
+        if h.cpd == 0 {
+            for sep in [32u8, 45u8] {
+                if sep == '-' && !g.dashes {
+                    continue
+                }
+                b[p] = sep
+                if a.sug_checkword(mut st, b, 0) != 0 {
+                    h.info |= SPELL_BEST_SUG
+                    // remove suggestions that are not word pairs
+                    if !good {
+                        good = true
+                        w.clear()
+                    }
+                    push_front(mut w, b.clone())
+                }
+            }
+        }
+        if w.len() < MAXSUGGESTION && !g.nosplitsugs && !good {
+            let c1 = a.sug_checkword(mut st, b[0..p], h.cpd)
+            if c1 != 0 {
+                let c2 = a.sug_checkword(mut st, b[p + 1..n + 1], h.cpd)
+                if c2 != 0 {
+                    // Hungarian: a dash after 3 repeated letters or in a long compound
+                    let dash = a.langnum == LANG_HU && !forbidden
+                        && ((b[p - 1] == b[p + 1]
+                            && ((p > 1 && b[p - 1] == b[p - 2]) || b[p - 1] == at0(b, p + 2)))
+                            || (c1 == 3 && c2 >= 2))
+                    b[p] = if dash { '-' } else { ' ' }
+                    let fresh = !list_has(w, b)
+                    if fresh && w.len() < MAXSUGGESTION {
+                        w.push(b.clone())
+                    }
+                    if g.dashes && units_len(a.utf8, b[p + 1..n + 1]) > 1
+                        && units_len(a.utf8, b) - units_len(a.utf8, b[p..n + 1]) > 1
+                    {
+                        b[p] = '-'
+                        if fresh && w.len() < MAXSUGGESTION && !list_has(w, b) {
+                            w.push(b.clone())
+                        }
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+    good
+}
+
+pub fn push_front(mut w: Vec<Vec<u8>>, move x: Vec<u8>) {
+    w.push(x)
+    let i = w.len() - 1
+    while i > 0 {
+        w.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// Swapped neighbours, and two swaps in short words: ahev -> have, owudl -> would.
+fn AffixMgr.swapchar(a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, u: Vec<u16>, mut h: Hunt) {
+    let n = u.len()
+    if n < 2 {
+        return
+    }
+    let c = u.clone()
+    for i in 0..n - 1 {
+        if a.utf8 && st.sug_over() {
+            return
+        }
+        c.swap(i, i + 1)
+        a.try_units(mut st, mut w, mut h, c)
+        c.swap(i, i + 1)
+    }
+    if n == 4 || n == 5 {
+        c[0] = u[1]
+        c[1] = u[0]
+        c[2] = u[2]
+        c[n - 2] = u[n - 1]
+        c[n - 1] = u[n - 2]
+        a.try_units(mut st, mut w, mut h, c)
+        if n == 5 {
+            c[0] = u[0]
+            c[1] = u[2]
+            c[2] = u[1]
+            a.try_units(mut st, mut w, mut h, c)
+        }
+    }
+}
+
+/// Swapped characters that are not neighbours.
+fn AffixMgr.longswapchar(a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, u: Vec<u16>, mut h: Hunt) {
+    let c = u.clone()
+    let n = c.len()
+    for p in 0..n {
+        let from = if p > MAX_CHAR_DISTANCE { p - MAX_CHAR_DISTANCE } else { 0u64 }
+        for q in from..std.num.min(n, p + MAX_CHAR_DISTANCE + 1) {
+            let dist = if p > q { p - q } else { q - p }
+            if dist > 1 && c[p] != c[q] {
+                c.swap(p, q)
+                a.try_units(mut st, mut w, mut h, c)
+                c.swap(p, q)
+            }
+        }
+    }
+}
+
+/// A moved character.
+fn AffixMgr.movechar(a: AffixMgr, mut st: St, mut w: Vec<Vec<u8>>, u: Vec<u16>, mut h: Hunt) {
+    let n = u.len()
+    if n < 2 {
+        return
+    }
+    let c = u.clone()
+    for p in 0..n {
+        for q in p + 1..std.num.min(n, p + MAX_CHAR_DISTANCE + 1) {
+            c.swap(q, q - 1)
+            if q - p >= 2 {
+                a.try_units(mut st, mut w, mut h, c)
+            }
+        }
+        assign16(mut c, u)
+    }
+    for k in 0..n {
+        let p = n - 1 - k
+        for dist in 1..std.num.min(p, MAX_CHAR_DISTANCE) + 1 {
+            let q = p - dist
+            c.swap(q, q + 1)
+            if dist >= 2 {
+                a.try_units(mut st, mut w, mut h, c)
+            }
+        }
+        assign16(mut c, u)
+    }
+}
+
+/// n-gram score of `s1` against `s2`.
+@overflow(wrap)
+fn ngram(n: i64, s1: [u16], s2: [u16], opt: u8) -> i64 {
+    let l1 = s1.len().to_i64()
+    let l2 = s2.len().to_i64()
+    if l2 == 0 {
+        return 0
+    }
+    let weighted = (opt & NGRAM_WEIGHTED) != 0
+    let score: i64 = 0
+    let j: i64 = 1
+    while j <= n {
+        let ns: i64 = 0
+        let last = l1 - j
+        let i: i64 = 0
+        while i <= last {
+            if gram_in(s1, i.to_u64(), j.to_u64(), s2) {
+                ns += 1
+            } else if weighted {
+                ns -= 1
+                if i == 0 || i == last {
+                    ns -= 1
+                }
+            }
+            i += 1
+        }
+        score += ns
+        if ns < 2 && !weighted {
+            break
+        }
+        j += 1
+    }
+    let ns: i64 = 0
+    if (opt & NGRAM_LONGER_WORSE) != 0 {
+        ns = l2 - l1 - 2
+    }
+    if (opt & NGRAM_ANY_MISMATCH) != 0 {
+        ns = (if l2 > l1 { l2 - l1 } else { l1 - l2 }) - 2
+    }
+    if ns > 0 { score - ns } else { score }
+}
+
+/// n-gram scores of one word against many: `ngram(n, word, s2 in lower case, opt)` without NGRAM_WEIGHTED.
+struct Grams {
+    // the class of each character by its lower case: 0 when it is not in the word
+    class: Vec<u8>
+    // the class at each place of the word
+    of: Vec<u8>
+    // where each class is in `s2`, a bit for each place
+    at: Vec<u64>
+    // where the piece that starts at each place of the word is in `s2`
+    run: Vec<u64>
+    usable: bool
+}
+
+fn Grams.new(m: Mode, w: [u16]) -> Grams {
+    let own: Vec<u8> = Vec.filled(65536, 0u8)
+    let g = Grams { class: [], of: [], at: [0], run: [], usable: w.len() <= 200 }
+    if !g.usable {
+        return g
+    }
+    for c in w {
+        if own[c.to_u64()] == 0 {
+            own[c.to_u64()] = g.at.len().to_u8()
+            g.at.push(0)
+        }
+        g.of.push(own[c.to_u64()])
+        g.run.push(0)
+    }
+    if !m.low {
+        g.class = own
+        return g
+    }
+    let all: Vec<u16> = Vec.with_capacity(65536)
+    for c in 0u64..(if m.utf8 { 65536u64 } else { 256u64 }) {
+        all.push(c.to_u16())
+    }
+    m.lower(mut all)
+    g.class.reserve(all.len())
+    for c in all {
+        g.class.push(own[c.to_u64()])
+    }
+    g
+}
+
+/// The score against `s2`, which need not be in lower case; `None` when `s2` is too long for this.
+@overflow(wrap)
+fn Grams.score(mut g: Grams, n: i64, s2: [u16], opt: u8) -> Option<i64> {
+    let l1 = g.of.len()
+    let l2 = s2.len()
+    if !g.usable || l2 > 64 {
+        return .None
+    }
+    if l2 == 0 {
+        return .Some(0)
+    }
+    for i in 0..g.at.len() {
+        g.at[i] = 0
+    }
+    let bit: u64 = 1
+    for c in s2 {
+        let k = g.class[c.to_u64()].to_u64()
+        g.at[k] = g.at[k] | bit
+        bit = bit << 1
+    }
+    let score: i64 = 0
+    let j: u64 = 1
+    while j.to_i64() <= n {
+        let ns: i64 = 0
+        if j == 1 {
+            for i in 0..l1 {
+                let x = g.at[g.of[i].to_u64()]
+                g.run[i] = x
+                if x != 0 {
+                    ns += 1
+                }
+            }
+        } else if j <= l1 && j <= l2 {
+            for i in 0..l1 - j + 1 {
+                let x = g.run[i] & (g.at[g.of[i + j - 1].to_u64()] >> (j - 1))
+                g.run[i] = x
+                if x != 0 {
+                    ns += 1
+                }
+            }
+        }
+        score += ns
+        if ns < 2 {
+            break
+        }
+        j += 1
+    }
+    let d = l2.to_i64() - l1.to_i64()
+    let ns: i64 = 0
+    if (opt & NGRAM_LONGER_WORSE) != 0 {
+        ns = d - 2
+    }
+    if (opt & NGRAM_ANY_MISMATCH) != 0 {
+        ns = (if d > 0 { d } else { -d }) - 2
+    }
+    .Some(if ns > 0 { score - ns } else { score })
+}
+
+/// `ngram` of the word of `g`, which is `w`, against the lower case of `s2`.
+@inline
+fn Grams.against(mut g: Grams, m: Mode, n: i64, w: [u16], mut s2: Vec<u16>, opt: u8) -> i64 {
+    if g.score(n, s2, opt) is .Some(sc) {
+        return sc
+    }
+    if m.low {
+        m.lower(mut s2)
+    }
+    ngram(n, w, s2, opt)
+}
+
+/// Whether the `j` units of `s1` at `i` occur in `s2`.
+@inline
+fn gram_in(s1: [u16], i: u64, j: u64, s2: [u16]) -> bool {
+    let first = s1[i]
+    if j > s2.len() {
+        return false
+    }
+    for l in 0..s2.len() - j + 1 {
+        if s2[l] == first {
+            let k: u64 = 1
+            while k < j && s1[i + k] == s2[l + k] {
+                k += 1
+            }
+            if k == j {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// How `ngsuggest` reads words: a word beyond the BMP switches it to bytes.
+@derive(Copy)
+struct Mode {
+    utf8: bool
+    low: bool
+    cs: u64
+    langnum: i32
+    complex: bool
+}
+
+fn Mode.lower(m: Mode, mut u: Vec<u16>) {
+    allsmall_units(m.utf8, mut u, m.cs, m.langnum)
+}
+
+/// Length of the common start of `s1` and the decapitalised `s2`.
+fn Mode.leftcommon(m: Mode, s1: [u16], s2: [u16]) -> i64 {
+    let l1 = s1.len()
+    let l2 = s2.len()
+    if m.complex {
+        return if l1 > 0 && l2 > 0 && (m.utf8 || l1 <= l2) && s1[l1 - 1] == s2[l2 - 1] { 1 } else { 0 }
+    }
+    let x: u16 = if l1 > 0 { s1[0] } else { 0 }
+    let y: u16 = if l2 > 0 { s2[0] } else { 0 }
+    if x != y {
+        let low = if m.utf8 { uni_lower(y, m.langnum) } else { cs_lower(m.cs, y.to_u8()).to_u16() }
+        if x != low {
+            return 0
+        }
+    }
+    let i: u64 = 1
+    while i < l1 && i < l2 && s1[i] == s2[i] {
+        i += 1
+    }
+    i.to_i64()
+}
+
+/// Number of equal positions; `swap` tells whether the rest is one swap of two characters.
+fn Mode.common_positions(m: Mode, s1: [u16], s2_in: [u16], mut swap: bool) -> i64 {
+    swap = false
+    if s1.len() == 0 || s2_in.len() == 0 {
+        return 0
+    }
+    let s2 = s2_in.to_vec()
+    let at = if m.complex { s2.len() - 1 } else { 0u64 }
+    if m.utf8 {
+        s2[at] = uni_lower(s2[at], m.langnum)
+    } else if m.complex {
+        s2[at] = cs_lower(m.cs, s2[at].to_u8()).to_u16()
+    } else {
+        m.lower(mut s2)
+    }
+    let num: i64 = 0
+    let diff: u64 = 0
+    let d: [u64; 2] = [0, 0]
+    for i in 0..std.num.min(s1.len(), s2.len()) {
+        if s1[i] == s2[i] {
+            num += 1
+        } else {
+            if diff < 2 {
+                d[diff] = i
+            }
+            diff += 1
+        }
+    }
+    swap = diff == 2 && s1.len() == s2.len() && s1[d[0]] == s2[d[1]] && s1[d[1]] == s2[d[0]]
+    num
+}
+
+/// Length of the longest common subsequence. The table cells wrap at 8 bits, as upstream's do.
+fn lcslen(s: [u16], s2: [u16]) -> i64 {
+    let m = s.len()
+    let n = s2.len()
+    if m == 0 || n == 0 {
+        return 0
+    }
+    let w = n + 1
+    let c: Vec<i8> = Vec.filled(w, 0i8)
+    // 1 up, 2 left, 3 both
+    let b: Vec<u8> = Vec.zeroed_u8((m + 1) * w)
+    for i in 1..m + 1 {
+        let diag: i8 = 0
+        for j in 1..w {
+            let up = c[j]
+            if s[i - 1] == s2[j - 1] {
+                c[j] = diag.wrapping_add(1)
+                b[i * w + j] = 3
+            } else if up >= c[j - 1] {
+                b[i * w + j] = 1
+            } else {
+                c[j] = c[j - 1]
+                b[i * w + j] = 2
+            }
+            diag = up
+        }
+    }
+    let len: i64 = 0
+    let i = m
+    let j = n
+    while i != 0 && j != 0 {
+        let x = b[i * w + j]
+        if x == 3 {
+            len += 1
+            i -= 1
+            j -= 1
+        } else if x == 1 {
+            i -= 1
+        } else {
+            j -= 1
+        }
+    }
+    len
+}
+
+/// The best roots so far: a list where the worst one is replaced first.
+struct Best {
+    id: Vec<u32>
+    score: Vec<i64>
+    low: u64
+}
+
+fn Best.new(n: u64) -> Best {
+    let s: Vec<i64> = []
+    for i in 0..n {
+        s.push(-100 * i.to_i64())
+    }
+    Best { id: Vec.filled(n, NONE), score: s, low: n - 1 }
+}
+
+/// Puts `id` in place of the worst one when it scores more; gives its slot, or NPOS.
+fn Best.offer(mut b: Best, id: u32, sc: i64) -> u64 {
+    if sc <= b.score[b.low] {
+        return NPOS
+    }
+    let at = b.low
+    b.score[at] = sc
+    b.id[at] = id
+    let lval = sc
+    for j in 0..b.score.len() {
+        if b.score[j] < lval {
+            b.low = j
+            lval = b.score[j]
+        }
+    }
+    at
+}
+
+/// Sorts by decreasing score, keeping the order of equals.
+fn Best.sort(mut b: Best) {
+    for m in 1..b.score.len() {
+        let j = m
+        while j > 0 && b.score[j - 1] < b.score[j] {
+            b.score.swap(j - 1, j)
+            b.id.swap(j - 1, j)
+            j -= 1
+        }
+    }
+}
+
+fn abs(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+/// Suggestions for a very poorly spelled word, by similarity to every root of the dictionaries.
+pub fn Dict.ngsuggest(d: Dict, mut st: St, mut wlst: Vec<Vec<u8>>, w0: [u8], nocap: bool) {
+    let a = d.a
+    let s = a.store
+    let word = w0.to_vec()
+    if a.complexprefixes {
+        reverse_by(a.utf8, mut word)
+    }
+    let m = Mode { utf8: a.utf8, low: true, cs: a.cs, langnum: a.langnum, complex: a.complexprefixes }
+    let ww: Vec<u16> = []
+    let n = to_units(m.utf8, mut ww, word)
+    let nonbmp = n == -1
+    if nonbmp {
+        m.utf8 = false
+        m.low = false
+        m.cs = get_current_cs(b"iso88591")
+        n = to_units(false, mut ww, word)
+    }
+    if n > (if m.utf8 { 1200i64 } else { 400i64 }) {
+        return
+    }
+
+    let grams = Grams.new(m, ww)
+    let roots = Best.new(MAX_ROOTS)
+    let phroots = Best.new(MAX_ROOTS)
+    let wt: Vec<u16> = []
+    let wc: Vec<u16> = []
+    let wf: Vec<u16> = []
+    let f: Vec<u8> = []
+    let cand: Vec<u8> = []
+    let has_ph = a.phone is .Some(_)
+    if a.phone is .Some(ph) {
+        assign(mut cand, word)
+        if m.utf8 {
+            u8_u16(mut wc, word)
+            mkallcap_utf(mut wc, a.langnum)
+            u16_u8(mut cand, wc)
+        } else if !nonbmp {
+            mkallcap(mut cand, m.cs)
+        }
+        to_units(m.utf8, mut wt, phonet(cand, ph))
+    }
+    let skip_caps = nocap && !has_ph && a.langnum != LANG_DE
+    for dic in a.dics {
+        for head in dic.table {
+            let hp = head
+            while hp != NONE {
+                let id = hp
+                let e = s.ents[hp.to_u64()]
+                hp = e.next
+                let dl = abs(n - e.clen.to_i64())
+                let phon = (e.var & H_OPT_PHON) != 0
+                if (dl > 4 && !nonbmp) || (skip_caps && (e.var & H_OPT_INITCAP) != 0 && !phon) {
+                    continue
+                }
+                if e.alen > 0
+                    && (a.hf(id, a.forbiddenword) || a.hf(id, ONLYUPCASEFLAG) || a.hf(id, a.nosuggest)
+                        || a.hf(id, a.nongramsuggest) || a.hf(id, a.onlyincompound))
+                {
+                    continue
+                }
+                to_units(m.utf8, mut wf, s.word(id))
+                let left = m.leftcommon(ww, wf)
+                let sc = grams.against(m, 3, ww, mut wf, NGRAM_LONGER_WORSE) + left
+                // check special pronunciation
+                if phon && copy_field(mut f, s.data(id), b"ph:") {
+                    to_units(m.utf8, mut wf, f)
+                    left = m.leftcommon(ww, wf)
+                    if m.low {
+                        m.lower(mut wf)
+                    }
+                    sc = std.num.max(sc, ngram(3, ww, wf, NGRAM_LONGER_WORSE) + left)
+                }
+                if a.phone is .Some(ph) {
+                    if sc > 2 && dl <= 3 {
+                        assign(mut cand, s.word(id))
+                        if m.utf8 {
+                            u8_u16(mut wc, cand)
+                            mkallcap_utf(mut wc, a.langnum)
+                            u16_u8(mut cand, wc)
+                        } else {
+                            mkallcap(mut cand, m.cs)
+                        }
+                        to_units(m.utf8, mut wf, phonet(cand, ph))
+                        phroots.offer(id, 2 * ngram(3, wt, wf, NGRAM_LONGER_WORSE))
+                    }
+                }
+                roots.offer(id, sc)
+            }
+        }
+    }
+
+    // minimum score of a passable suggestion: that of the word mangled in three ways
+    let thresh: i64 = 0
+    for sp in 1u64..4u64 {
+        let mw = ww.clone()
+        let k = sp
+        while k < mw.len() {
+            mw[k] = STAR
+            k += 4
+        }
+        if m.low {
+            m.lower(mut mw)
+        }
+        thresh += ngram(n, ww, mw, NGRAM_ANY_MISMATCH)
+    }
+    thresh = thresh / 3 - 1
+
+    // expand affixes on each of these roots
+    let best = Best.new(MAX_GUESS)
+    let pool: Vec<Guess> = []
+    for r in roots.id {
+        if r == NONE {
+            continue
+        }
+        let field = (s.ents[r.to_u64()].var & H_OPT_PHON) != 0 && copy_field(mut f, s.data(r), b"ph:")
+        let gs: Vec<Guess> = if field {
+            a.expand_rootword(r, MAX_WORDS, word, .Some(f))
+        } else {
+            a.expand_rootword(r, MAX_WORDS, word, .None)
+        }
+        for x in move gs {
+            to_units(m.utf8, mut wf, x.word)
+            let left = m.leftcommon(ww, wf)
+            let sc = grams.against(m, n, ww, mut wf, NGRAM_ANY_MISMATCH) + left
+            if sc > thresh && best.offer(pool.len().to_u32(), sc) != NPOS {
+                pool.push(x)
+            }
+        }
+    }
+    best.sort()
+    if has_ph {
+        phroots.sort()
+    }
+
+    // weight the guesses by the longest common subsequence and by weighted n-grams
+    let swap = false
+    let fact: f64 = 1.0
+    if a.maxdiff >= 0 {
+        fact = (10.0 - a.maxdiff.to_f64()) / 5.0
+    }
+    let wl = ww.clone()
+    if m.low {
+        m.lower(mut wl)
+    }
+    for i in 0..MAX_GUESS {
+        let id = best.id[i]
+        if id == NONE {
+            continue
+        }
+        let len = m.lowered(mut wf, pool[id.to_u64()].word, nonbmp)
+        let lcs = lcslen(ww, wf)
+        // same characters with different casing
+        if n == len && n == lcs {
+            best.score[i] += 2000
+            break
+        }
+        let re = ngram(2, ww, wf, NGRAM_ANY_MISMATCH | NGRAM_WEIGHTED)
+            + ngram(2, wf, wl, NGRAM_ANY_MISMATCH | NGRAM_WEIGHTED)
+        let sc = 2 * lcs - abs(n - len) + m.leftcommon(ww, wf) + ngram(4, ww, wf, NGRAM_ANY_MISMATCH) + re
+        if !nonbmp && m.common_positions(ww, wf, mut swap) != 0 {
+            sc += 1
+        }
+        if swap {
+            sc += 10
+        }
+        let span = if has_ph { len } else { n + len }
+        if re.to_f64() < span.to_f64() * fact {
+            sc -= 1000
+        }
+        best.score[i] = sc
+    }
+    best.sort()
+    if has_ph {
+        for i in 0..MAX_ROOTS {
+            if phroots.id[i] != NONE {
+                let len = m.lowered(mut wf, s.word(phroots.id[i]), nonbmp)
+                phroots.score[i] += 2 * lcslen(ww, wf) - abs(n - len) + m.leftcommon(ww, wf)
+            }
+        }
+        phroots.sort()
+    }
+
+    // copy over
+    let oldns = wlst.len()
+    let same = false
+    for i in 0..MAX_GUESS {
+        let id = best.id[i]
+        let sc = best.score[i]
+        if id == NONE || wlst.len() >= oldns + d.sug.maxngramsugs || wlst.len() >= MAXSUGGESTION
+            || (same && sc <= 1000)
+        {
+            continue
+        }
+        // leave only excellent suggestions, if any
+        if sc > 1000 {
+            same = true
+        } else if sc < -100 {
+            same = true
+            // keep the best one, unless in ONLYMAXDIFF mode
+            if wlst.len() > oldns || a.onlymaxdiff {
+                continue
+            }
+        }
+        let x = pool[id.to_u64()]
+        let shown = if x.orig is .Some(o) { o.clone() } else { x.word.clone() }
+        if a.fresh_sug(mut st, wlst, shown, x.word) {
+            wlst.push(shown)
+        }
+    }
+    oldns = wlst.len()
+    if has_ph {
+        for r in phroots.id {
+            if r != NONE && wlst.len() < oldns + MAXPHONSUGS && wlst.len() < MAXSUGGESTION {
+                let x = s.word(r)
+                if a.fresh_sug(mut st, wlst, x, x) {
+                    wlst.push(x.to_vec())
+                }
+            }
+        }
+    }
+}
+
+/// Leaves the lower-case units of `word` in `dest`; gives its length, -1 for a word beyond the BMP.
+fn Mode.lowered(m: Mode, mut dest: Vec<u16>, word: [u8], nonbmp: bool) -> i64 {
+    let n = to_units(m.utf8, mut dest, word)
+    if !nonbmp {
+        m.lower(mut dest)
+    }
+    n
+}
+
+/// Whether `shown` holds no earlier suggestion and `word` is not a forbidden one. The first suggestion
+/// always passes, as it does upstream.
+fn AffixMgr.fresh_sug(a: AffixMgr, mut st: St, wlst: Vec<Vec<u8>>, shown: [u8], word: [u8]) -> bool {
+    if wlst.len() == 0 {
+        return true
+    }
+    for w in wlst {
+        if has(shown, w) {
+            return false
+        }
+    }
+    a.sug_checkword(mut st, word, 0) != 0
+}
+
+/// Analyses of `w0`, one a line.
+pub fn AffixMgr.suggest_morph(a: AffixMgr, mut st: St, w0: [u8]) -> Vec<u8> {
+    let r: Vec<u8> = []
+    let w = w0.to_vec()
+    if a.complexprefixes {
+        reverse_by(a.utf8, mut w)
+    }
+    let h = a.lookup(w)
+    while h != NONE {
+        if !(a.hf(h, a.forbiddenword) || a.hf(h, a.needaffix) || a.hf(h, a.onlyincompound)) {
+            a.append_morph_stem(mut r, h)
+            if a.store.has_data(h) {
+                push_field(mut r, b"", a.store.data(h))
+            }
+            r.push('\n')
+        }
+        h = a.store.homonym(h)
+    }
+    st.memo.clear()
+    r.push_bytes(a.affix_check_morph(mut st, w, 0, w.len(), 0, IN_CPD_NOT))
+    if a.get_compound() && r.len() == 0 {
+        st.clear_rwords()
+        a.compound_check_morph(mut st, w, Cpd {}, mut r, b"")
+    }
+    line_uniq(mut r, '\n')
+    r
+}
+
+/// The next suffix field at or after `from`, trying derivational, inflectional and terminal ones.
+fn any_sfx(m: [u8], from: u64) -> u64 {
+    let p = find_from(m, b"ds:", from)
+    if p == NPOS {
+        p = find_from(m, b"is:", from)
+    }
+    if p == NPOS {
+        p = find_from(m, b"ts:", from)
+    }
+    p
+}
+
+fn get_sfxcount(m: [u8]) -> i32 {
+    let n: i32 = 0
+    let p = any_sfx(m, 0)
+    while p != NPOS {
+        n += 1
+        p = any_sfx(m, p + 1)
+    }
+    n
+}
+
+fn AffixMgr.push_gen(a: AffixMgr, mut r: Vec<u8>, h: u32, pattern: [u8]) {
+    let g = a.morphgen(a.store.word(h), a.store.astr(h), a.store.data(h), pattern, 0, 0)
+    if g.len() > 0 {
+        r.push_bytes(g)
+        r.push('\n')
+    }
+}
+
+/// Forms of root `h` and its allomorphs that match `pattern`, one a line.
+fn AffixMgr.suggest_hentry_gen(a: AffixMgr, h: u32, pattern: [u8]) -> Vec<u8> {
+    let r: Vec<u8> = []
+    let data = a.store.data(h)
+    if get_sfxcount(data) > get_sfxcount(pattern) || !a.store.has_data(h) {
+        return r
+    }
+    a.push_gen(mut r, h, pattern)
+    let p = find_from(data, b"al:", 0)
+    while p != NPOS {
+        p += MORPH_TAG_LEN
+        let n = fieldlen(data[p..data.len()])
+        let h2 = a.lookup(data[p..p + n])
+        while h2 != NONE {
+            if a.store.has_data(h2) {
+                let d2 = a.store.data(h2)
+                let at = find_from(d2, b"st:", 0)
+                if at != NPOS {
+                    let stem = d2[at + MORPH_TAG_LEN..d2.len()]
+                    if starts(a.store.word(h), stem[0..fieldlen(stem)]) {
+                        a.push_gen(mut r, h2, pattern)
+                    }
+                }
+            }
+            h2 = a.store.homonym(h2)
+        }
+        p = find_from(data, b"al:", p + n)
+    }
+    r
+}
+
+/// Splits at " | ", which separates alternative analyses.
+pub fn split_alts(desc: [u8]) -> Vec<Vec<u8>> {
+    let t = desc.to_vec()
+    let p = find_from(t, b" | ", 0)
+    while p != NPOS {
+        t[p + 1] = 11
+        p = find_from(t, b" | ", p)
+    }
+    line_tok(t, 11)
+}
+
+/// Forms of the stems in `desc` that carry the suffix fields of `pattern0`.
+pub fn AffixMgr.suggest_gen(a: AffixMgr, desc: Vec<Vec<u8>>, pattern0: [u8], start: i64) -> Vec<u8> {
+    let r2: Vec<u8> = []
+    if desc.len() == 0 {
+        return r2
+    }
+    let pattern = pattern0.to_vec()
+    // with derivational suffixes and then with them taken as terminal ones
+    while true {
+        for k in desc {
+            if now() - start > TIMELIMIT_GLOBAL_NS {
+                return r2
+            }
+            // compound word parts, except the last one
+            let parts: Vec<u8> = []
+            let last = append_compound_parts(k, mut parts)
+            let s = k[last..k.len()]
+            for i in move split_alts(s) {
+                let is = find_from(i, b"is:", 0)
+                if is != NPOS {
+                    i.truncate(is)
+                }
+                let ts = find_from(i, b"ts:", 0)
+                while ts != NPOS {
+                    i[ts] = '_'
+                    ts = find_from(i, b"ts:", 0)
+                }
+                let stem: Vec<u8> = []
+                if !copy_field(mut stem, s, b"st:") {
+                    continue
+                }
+                let h = a.lookup(stem)
+                while h != NONE {
+                    if now() - start > TIMELIMIT_GLOBAL_NS {
+                        return r2
+                    }
+                    let np = i.clone()
+                    np.push_bytes(pattern)
+                    let sg = a.suggest_hentry_gen(h, np)
+                    if sg.len() == 0 {
+                        sg = a.suggest_hentry_gen(h, pattern)
+                    }
+                    for g in line_tok(sg, '\n') {
+                        r2.push('\n')
+                        r2.push_bytes(parts)
+                        let field: Vec<u8> = []
+                        copy_field(mut field, i, b"sp:")
+                        r2.push_bytes(field)
+                        r2.push_bytes(g)
+                    }
+                    h = a.store.homonym(h)
+                }
+            }
+        }
+        if r2.len() > 0 || !has(pattern, b"ds:") {
+            break
+        }
+        strrep(mut pattern, b"ds:", b"ts:")
+    }
+    r2
+}

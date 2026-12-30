@@ -1,0 +1,3 @@
+# test data must stay as it is, byte for byte
+/tests/upstream/** -text
+/scripts/dict/** -text

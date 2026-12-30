@@ -1,0 +1,776 @@
+// Port of Hunspell 1.7.6 src/hunspell/csutil.cxx: byte strings, UTF-8, case and field helpers.
+// Upstream strings are `Vec<u8>`/`[u8]` here, and a `w_char` is its BMP code point in a `u16`.
+namespace hunspell
+
+pub const NONE: u32 = 4294967295
+pub const NPOS: u64 = 18446744073709551615
+
+pub const FORBIDDENWORD: u16 = 65510
+pub const DEFAULTFLAGS: u32 = 65510
+pub const ONLYUPCASEFLAG: u16 = 65511
+
+pub const MORPH_TAG_LEN: u64 = 3
+
+pub const NOCAP: u8 = 0
+pub const INITCAP: u8 = 1
+pub const ALLCAP: u8 = 2
+pub const HUHCAP: u8 = 3
+pub const HUHINITCAP: u8 = 4
+
+pub const LANG_AZ: i32 = 100
+pub const LANG_CRH: i32 = 102
+pub const LANG_DE: i32 = 49
+pub const LANG_HU: i32 = 36
+pub const LANG_TR: i32 = 90
+pub const LANG_XX: i32 = 999
+
+/// `std::string::find(needle, from)`: the position, or `NPOS`.
+pub fn find_from(d: [u8], needle: [u8], from: u64) -> u64 {
+    if from > d.len() {
+        return NPOS
+    }
+    let at = std.bytes.find(d, from, d.len(), needle)
+    if at + needle.len() > d.len() || (at == d.len() && needle.len() > 0) { NPOS } else { at }
+}
+
+/// `std::string::find(c, from)`: the position, or `NPOS`.
+pub fn find_char(d: [u8], c: u8, from: u64) -> u64 {
+    if from >= d.len() {
+        return NPOS
+    }
+    let at = std.bytes.find_byte(d, from, d.len(), c)
+    if at == d.len() { NPOS } else { at }
+}
+
+pub fn has(d: [u8], needle: [u8]) -> bool {
+    find_from(d, needle, 0) != NPOS
+}
+
+pub fn starts(d: [u8], prefix: [u8]) -> bool {
+    d.len() >= prefix.len() && std.bytes.eq(d[0..prefix.len()], prefix)
+}
+
+@inline
+pub fn eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+/// The part of `d` before its first NUL: what C sees through `c_str()`.
+pub fn cstr(d: [u8]) -> [u8] {
+    d[0..std.bytes.find_byte(d, 0, d.len(), 0)]
+}
+
+/// `dest.assign(src)`.
+pub fn assign(mut dest: Vec<u8>, src: [u8]) {
+    dest.clear()
+    dest.push_bytes(src)
+}
+
+pub fn assign16(mut dest: Vec<u16>, src: [u16]) {
+    dest.clear()
+    for c in src {
+        dest.push(c)
+    }
+}
+
+pub fn is_space(c: u8) -> bool {
+    c == ' ' || (c >= 9 && c <= 13)
+}
+
+pub fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Sorts flags; equal ones all stay.
+pub fn sort_flags(mut v: Vec<u16>) {
+    let n = v.len()
+    let sorted = true
+    for i in 1..n {
+        if v[i - 1] > v[i] {
+            sorted = false
+            break
+        }
+    }
+    if sorted {
+        return
+    }
+    if n < 24 {
+        for i in 1..n {
+            let x = v[i]
+            let j = i
+            while j > 0 && v[j - 1] > x {
+                v[j] = v[j - 1]
+                j -= 1
+            }
+            v[j] = x
+        }
+        return
+    }
+    // as a set of bits, and a second set for its words that are not empty
+    let set: [u64; 1024] = [0; 1024]
+    let used: [u64; 16] = [0; 16]
+    let twice = false
+    for x in v {
+        let k = (x >> 6).to_u64()
+        let bit = 1u64 << (x & 63).to_u64()
+        twice = twice || (set[k] & bit) != 0
+        set[k] = set[k] | bit
+        used[k >> 6] = used[k >> 6] | (1u64 << (k & 63))
+    }
+    if !twice {
+        v.clear()
+        for u in 0u64..16u64 {
+            let ks = used[u]
+            while ks != 0 {
+                let k = (u << 6) + ks.trailing_zeros()
+                ks = ks & (ks - 1)
+                let rest = set[k]
+                while rest != 0 {
+                    v.push(((k << 6) + rest.trailing_zeros()).to_u16())
+                    rest = rest & (rest - 1)
+                }
+            }
+        }
+        return
+    }
+    // by the low byte, then by the high byte
+    let from = v.clone()
+    for shift in [0u16, 8u16] {
+        let at: [u64; 257] = [0; 257]
+        for x in from {
+            at[((x >> shift) & 255).to_u64() + 1] += 1
+        }
+        for i in 1u64..257u64 {
+            at[i] += at[i - 1]
+        }
+        for x in from {
+            let b = ((x >> shift) & 255).to_u64()
+            v[at[b]] = x
+            at[b] += 1
+        }
+        if shift == 0 {
+            assign16(mut from, v)
+        }
+    }
+}
+
+/// C `atoi`: leading spaces, a sign, digits; `strtol` saturation cut to 32 bits.
+pub fn atoi(d: [u8]) -> i32 {
+    let i: u64 = 0
+    while i < d.len() && is_space(d[i]) {
+        i += 1
+    }
+    let neg = false
+    if i < d.len() && (d[i] == '-' || d[i] == '+') {
+        neg = d[i] == '-'
+        i += 1
+    }
+    let v: u64 = 0
+    while i < d.len() && is_digit(d[i]) {
+        if v > 922337203685477580 {
+            return if neg { 0 } else { -1 }
+        }
+        v = v * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    if v > 9223372036854775807 {
+        return if neg { 0 } else { -1 }
+    }
+    let r = v.to_u32()
+    if neg { 0u32.wrapping_sub(r).to_i32() } else { r.to_i32() }
+}
+
+@inline
+pub fn is_cont(c: u8) -> bool {
+    (c & 192) == 128
+}
+
+pub fn utf8_next(s: [u8], pos: u64) -> u64 {
+    let p = pos
+    if p < s.len() {
+        p += 1
+        while p < s.len() && is_cont(s[p]) {
+            p += 1
+        }
+    }
+    p
+}
+
+@inline
+pub fn push_cp(mut dest: Vec<u8>, cp: u16) {
+    if cp < 128 {
+        dest.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        dest.push_byte((192 | (cp >> 6)).to_u8())
+        dest.push_byte((128 | (cp & 63)).to_u8())
+    } else {
+        dest.push_byte((224 | (cp >> 12)).to_u8())
+        dest.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        dest.push_byte((128 | (cp & 63)).to_u8())
+    }
+}
+
+pub fn u16_u8(mut dest: Vec<u8>, src: [u16]) {
+    dest.clear()
+    for cp in src {
+        push_cp(mut dest, cp)
+    }
+}
+
+/// Decodes UTF-8 into BMP code points: how many, or -1 at a byte that starts a longer sequence.
+pub fn u8_u16(mut dest: Vec<u16>, src: [u8]) -> i64 {
+    dest.clear()
+    let n = src.len()
+    dest.reserve(n)
+    let p: u64 = 0
+    while p < n {
+        let b0 = src[p].to_u16()
+        let cp: u16 = 65533
+        if b0 < 128 {
+            cp = b0
+        } else if b0 < 192 {
+            cp = 65533
+        } else if b0 < 224 {
+            if p + 1 < n && is_cont(src[p + 1]) {
+                cp = ((b0 & 31) << 6) | (src[p + 1].to_u16() & 63)
+                p += 1
+            }
+        } else if b0 < 240 {
+            if p + 1 < n && is_cont(src[p + 1]) {
+                let b1 = src[p + 1].to_u16()
+                p += 1
+                if p + 1 < n && is_cont(src[p + 1]) {
+                    cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (src[p + 1].to_u16() & 63)
+                    p += 1
+                }
+            }
+        } else {
+            dest.push(65533)
+            return -1
+        }
+        dest.push(cp)
+        p += 1
+    }
+    dest.len().to_i64()
+}
+
+/// First character only (`u8_u16(.., true)`); `dest` holds at most one code point.
+pub fn u8_u16_first(mut dest: Vec<u16>, src: [u8]) {
+    let end: u64 = 0
+    if src.len() > 0 {
+        end = std.num.min(src.len(), 3)
+        if src[0] < 128 {
+            end = 1
+        }
+    }
+    u8_u16(mut dest, src[0..end])
+    dest.truncate(1)
+}
+
+/// One `mystrsep` piece: `from..to`, where `from == line.len()` means none is left.
+@derive(Copy)
+pub struct Piece {
+    from: u64
+    to: u64
+}
+
+pub fn strsep(s: [u8], at: u64) -> Piece {
+    let sp = at
+    while sp < s.len() && (s[sp] == ' ' || s[sp] == '\t') {
+        sp += 1
+    }
+    let dp = sp
+    while dp < s.len() && s[dp] != ' ' && s[dp] != '\t' {
+        dp += 1
+    }
+    Piece { from: sp, to: dp }
+}
+
+pub fn chomp(mut s: Vec<u8>) {
+    let k = s.len()
+    let size = k
+    if k > 0 && (s[k - 1] == '\r' || s[k - 1] == '\n') {
+        size -= 1
+    }
+    if k > 1 && s[k - 2] == '\r' {
+        size -= 1
+    }
+    s.truncate(size)
+}
+
+/// Non-empty pieces of `text` between `breakchar`s.
+pub fn line_tok(text: [u8], breakchar: u8) -> Vec<Vec<u8>> {
+    let ret: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), breakchar)
+        if end > at {
+            ret.push(text[at..end].to_vec())
+        }
+        at = end + 1
+    }
+    ret
+}
+
+pub fn list_has(list: Vec<Vec<u8>>, w: [u8]) -> bool {
+    for x in list {
+        if eq(x, w) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn uniqlist(mut list: Vec<Vec<u8>>) {
+    if list.len() < 2 {
+        return
+    }
+    let seen: Map<Vec<u8>, bool> = Map.new()
+    let ret: Vec<Vec<u8>> = []
+    for w in move std.mem.take(mut list) {
+        if !seen.contains(w) {
+            seen.insert(w.clone(), true)
+            ret.push(w)
+        }
+    }
+    list = ret
+}
+
+pub fn line_uniq(mut text: Vec<u8>, breakchar: u8) {
+    let lines = line_tok(text, breakchar)
+    text.clear()
+    uniqlist(mut lines)
+    for i in 0..lines.len() {
+        if i > 0 {
+            text.push_byte(breakchar)
+        }
+        text.push_bytes(lines[i])
+    }
+}
+
+pub fn line_uniq_app(mut text: Vec<u8>, breakchar: u8) {
+    if find_char(text, breakchar, 0) == NPOS {
+        return
+    }
+    let lines = line_tok(text, breakchar)
+    text.clear()
+    if lines.len() == 0 {
+        return
+    }
+    uniqlist(mut lines)
+    if lines.len() == 1 {
+        text.push_bytes(lines[0])
+        return
+    }
+    text.push_bytes(b" ( ")
+    for l in lines {
+        text.push_bytes(l)
+        text.push_bytes(b" | ")
+    }
+    let k = text.len() - 2
+    text[k] = ')'
+}
+
+/// Appends `apd` to every line of `s`.
+pub fn strlinecat(mut s: Vec<u8>, apd: [u8]) {
+    let r: Vec<u8> = Vec.with_capacity(s.len() + apd.len() * 2)
+    let pos: u64 = 0
+    while true {
+        let end = find_char(s, '\n', pos)
+        if end == NPOS {
+            break
+        }
+        r.push_bytes(s[pos..end])
+        r.push_bytes(apd)
+        r.push_byte('\n')
+        pos = end + 1
+    }
+    r.push_bytes(s[pos..s.len()])
+    r.push_bytes(apd)
+    s = r
+}
+
+pub fn fieldlen(r: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < r.len() && r[n] != ' ' && r[n] != '\t' && r[n] != 0 && r[n] != '\n' {
+        n += 1
+    }
+    n
+}
+
+pub fn append_compound_parts(desc: [u8], mut result: Vec<u8>) -> u64 {
+    let part = find_from(desc, b"pa:", 0)
+    if part == NPOS {
+        return 0
+    }
+    let nextpart = find_from(desc, b"pa:", part + 1)
+    while nextpart != NPOS {
+        let from = part + MORPH_TAG_LEN
+        if from < nextpart {
+            let f = desc[from..nextpart]
+            result.push_bytes(f[0..fieldlen(f)])
+        }
+        part = nextpart
+        nextpart = find_from(desc, b"pa:", part + 1)
+    }
+    part
+}
+
+pub fn copy_field(mut dest: Vec<u8>, morph: [u8], tag: [u8]) -> bool {
+    let pos = find_from(morph, tag, 0)
+    if pos == NPOS {
+        return false
+    }
+    let from = pos + MORPH_TAG_LEN
+    let end = from
+    while end < morph.len() && morph[end] != ' ' && morph[end] != '\t' && morph[end] != '\n' {
+        end += 1
+    }
+    assign(mut dest, morph[from..end])
+    true
+}
+
+pub fn strrep(mut s: Vec<u8>, search: [u8], rep: [u8]) {
+    let pos = find_from(s, search, 0)
+    if pos == NPOS {
+        return
+    }
+    let r: Vec<u8> = Vec.with_capacity(s.len() + rep.len())
+    let at: u64 = 0
+    while pos != NPOS {
+        r.push_bytes(s[at..pos])
+        r.push_bytes(rep)
+        at = pos + search.len()
+        pos = find_from(s, search, at)
+    }
+    r.push_bytes(s[at..s.len()])
+    s = r
+}
+
+/// Reverses the word and returns its length in bytes.
+pub fn reverseword(mut w: Vec<u8>) -> u64 {
+    w.reverse()
+    w.len()
+}
+
+/// Reverses by UTF-8 character; like upstream it returns the length in bytes.
+pub fn reverseword_utf(mut w: Vec<u8>) -> u64 {
+    w.reverse()
+    let n = w.len()
+    let it: u64 = 0
+    while it < n {
+        // `it` counts from the end, as upstream's reverse iterator does
+        let k = n - 1 - it
+        let c = w[k] & 240
+        let left = n - it
+        if c < 192 {
+            it += 1
+        } else if c < 224 {
+            if left >= 2 {
+                w.swap(k, k - 1)
+                it += 2
+            } else {
+                it += 1
+            }
+        } else if c == 224 {
+            if left >= 3 {
+                w.swap(k, k - 2)
+                it += 3
+            } else {
+                it += 1
+            }
+        } else if left >= 4 {
+            w.swap(k, k - 3)
+            w.swap(k - 1, k - 2)
+            it += 4
+        } else {
+            it += 1
+        }
+    }
+    n
+}
+
+pub fn reverse_by(utf8: bool, mut w: Vec<u8>) -> u64 {
+    if utf8 { reverseword_utf(mut w) } else { reverseword(mut w) }
+}
+
+fn turkic(langnum: i32) -> bool {
+    langnum == LANG_AZ || langnum == LANG_TR || langnum == LANG_CRH
+}
+
+@inline
+pub fn uni_upper(c: u16, langnum: i32) -> u16 {
+    if c == 105 && turkic(langnum) {
+        return 304
+    }
+    let at = (hunspell.tables.PAGE[(c >> 8).to_u64()].to_u64() << 8) | (c & 255).to_u64()
+    let up = hunspell.tables.UTF_UPPER[at]
+    if up != 0 { up } else { c }
+}
+
+@inline
+pub fn uni_lower(c: u16, langnum: i32) -> u16 {
+    if c == 73 && turkic(langnum) {
+        return 305
+    }
+    let at = (hunspell.tables.PAGE[(c >> 8).to_u64()].to_u64() << 8) | (c & 255).to_u64()
+    let lo = hunspell.tables.UTF_LOWER[at]
+    if lo != 0 { lo } else { c }
+}
+
+pub fn uni_alpha(c: u16) -> bool {
+    let at = (hunspell.tables.PAGE[(c >> 8).to_u64()].to_u64() << 8) | (c & 255).to_u64()
+    hunspell.tables.UTF_ALPHA[at] != 0
+}
+
+/// `cs` is an 8-bit charset: the offset of its 256 rows in the case tables.
+@inline
+pub fn cs_upper(cs: u64, c: u8) -> u8 {
+    hunspell.tables.CS_UPPER[cs + c.to_u64()]
+}
+
+@inline
+pub fn cs_lower(cs: u64, c: u8) -> u8 {
+    hunspell.tables.CS_LOWER[cs + c.to_u64()]
+}
+
+@inline
+pub fn cs_case(cs: u64, c: u8) -> bool {
+    hunspell.tables.CS_CASE[cs + c.to_u64()] != 0
+}
+
+pub fn mkallcap(mut s: Vec<u8>, cs: u64) {
+    for i in 0..s.len() {
+        s[i] = cs_upper(cs, s[i])
+    }
+}
+
+pub fn mkallsmall(mut s: Vec<u8>, cs: u64) {
+    for i in 0..s.len() {
+        s[i] = cs_lower(cs, s[i])
+    }
+}
+
+pub fn mkinitcap(mut s: Vec<u8>, cs: u64) {
+    if s.len() > 0 {
+        s[0] = cs_upper(cs, s[0])
+    }
+}
+
+pub fn mkinitsmall(mut s: Vec<u8>, cs: u64) {
+    if s.len() > 0 {
+        s[0] = cs_lower(cs, s[0])
+    }
+}
+
+pub fn mkallcap_utf(mut u: Vec<u16>, langnum: i32) {
+    for i in 0..u.len() {
+        u[i] = uni_upper(u[i], langnum)
+    }
+}
+
+pub fn mkallsmall_utf(mut u: Vec<u16>, langnum: i32) {
+    for i in 0..u.len() {
+        u[i] = uni_lower(u[i], langnum)
+    }
+}
+
+pub fn mkinitcap_utf(mut u: Vec<u16>, langnum: i32) {
+    if u.len() > 0 {
+        u[0] = uni_upper(u[0], langnum)
+    }
+}
+
+pub fn mkinitsmall_utf(mut u: Vec<u16>, langnum: i32) {
+    if u.len() > 0 {
+        u[0] = uni_lower(u[0], langnum)
+    }
+}
+
+/// Offset of the case table for encoding name `es`; an unknown one means ISO-8859-1.
+pub fn get_current_cs(es: [u8]) -> u64 {
+    let norm = ""
+    for c in es {
+        if c >= 'A' && c <= 'Z' {
+            norm.push_byte(c + 32)
+        } else if (c >= 'a' && c <= 'z') || is_digit(c) {
+            norm.push_byte(c)
+        }
+    }
+    hunspell.tables.cs_offset(norm)
+}
+
+pub fn get_casechars(enc: [u8]) -> Vec<u8> {
+    let cs = get_current_cs(enc)
+    let r: Vec<u8> = []
+    for i in 0u64..256u64 {
+        let c = i.to_u8()
+        if cs_upper(cs, c) != cs_lower(cs, c) {
+            r.push(c)
+        }
+    }
+    r
+}
+
+pub fn get_lang_num(lang: [u8]) -> i32 {
+    match std.text.from_utf8_lossy(lang) {
+        "ar" => 96
+        "az" | "az_AZ" => 100
+        "bg" => 41
+        "ca" => 37
+        "crh" => 102
+        "cs" => 42
+        "da" => 45
+        "de" => 49
+        "el" => 30
+        "en" => 1
+        "es" => 34
+        "eu" => 10
+        "gl" => 38
+        "fr" => 2
+        "hr" => 78
+        "hu" | "hu_HU" => 36
+        "it" => 39
+        "la" => 99
+        "lv" => 101
+        "nl" => 31
+        "pl" => 48
+        "pt" => 3
+        "sv" => 50
+        "tr" | "tr_TR" => 90
+        "ru" => 7
+        "uk" => 80
+        _ => 999
+    }
+}
+
+fn captype_of(n: u64, ncap: u64, nneutral: u64, firstcap: bool) -> u8 {
+    if ncap == 0 {
+        NOCAP
+    } else if ncap == 1 && firstcap {
+        INITCAP
+    } else if ncap == n || ncap + nneutral == n {
+        ALLCAP
+    } else if ncap > 1 && firstcap {
+        HUHINITCAP
+    } else {
+        HUHCAP
+    }
+}
+
+/// Adds up `CS_KIND` and `UTF_KIND` values: capitals in the low half, characters without case in the high half.
+@inline
+fn tally(kind: u8) -> u64 {
+    (kind & 1).to_u64() | ((kind >> 1).to_u64() << 32)
+}
+
+pub fn get_captype(word: [u8], cs: u64) -> u8 {
+    let n: u64 = 0
+    for c in word {
+        n += tally(hunspell.tables.CS_KIND[cs + c.to_u64()])
+    }
+    let ncap = n & 4294967295
+    let nneutral = n >> 32
+    captype_of(word.len(), ncap, nneutral, ncap > 0 && cs_case(cs, word[0]))
+}
+
+pub fn get_captype_utf8(word: [u16], langnum: i32) -> u8 {
+    let ncap: u64 = 0
+    let nneutral: u64 = 0
+    if !turkic(langnum) {
+        let n: u64 = 0
+        for c in word {
+            let at = (hunspell.tables.PAGE[(c >> 8).to_u64()].to_u64() << 8) | (c & 255).to_u64()
+            n += tally(hunspell.tables.UTF_KIND[at])
+        }
+        ncap = n & 4294967295
+        nneutral = n >> 32
+    } else {
+        for c in word {
+            let low = uni_lower(c, langnum)
+            if c != low {
+                ncap += 1
+            }
+            if uni_upper(c, langnum) == low {
+                nneutral += 1
+            }
+        }
+    }
+    captype_of(word.len(), ncap, nneutral, ncap > 0 && word[0] != uni_lower(word[0], langnum))
+}
+
+/// `std::binary_search` over a sorted list.
+@inline
+pub fn sorted_has(xs: [u16], x: u16) -> bool {
+    let lo: u64 = 0
+    let n = xs.len()
+    while n > 0 {
+        let half = n >> 1
+        if xs[lo + half] < x {
+            lo += half + 1
+            n -= half + 1
+        } else {
+            n = half
+        }
+    }
+    lo < xs.len() && xs[lo] == x
+}
+
+pub fn remove_ignored_chars_utf(mut word: Vec<u8>, ignored: [u16]) -> u64 {
+    let w: Vec<u16> = []
+    u8_u16(mut w, word)
+    word.clear()
+    let n: u64 = 0
+    for c in w {
+        if !sorted_has(ignored, c) {
+            push_cp(mut word, c)
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn remove_ignored_chars(mut word: Vec<u8>, ignored: [u8]) -> u64 {
+    word.retain { c => find_char(ignored, c, 0) == NPOS }
+    word.len()
+}
+
+pub fn has_no_ignored_chars(word: [u8], ignored: [u8]) -> bool {
+    for c in ignored {
+        if find_char(word, c, 0) != NPOS {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_string(line: [u8], mut out: Vec<u8>) -> bool {
+    if out.len() > 0 {
+        return false
+    }
+    let np: u64 = 0
+    let i: u64 = 0
+    let p = strsep(line, 0)
+    while p.from != line.len() {
+        if i == 0 {
+            np += 1
+        } else if i == 1 {
+            out.push_bytes(line[p.from..p.to])
+            np += 1
+        }
+        i += 1
+        p = strsep(line, p.to)
+    }
+    np == 2
+}
+
+pub fn parse_array(line: [u8], mut out: Vec<u8>, mut out16: Vec<u16>, utf8: bool) -> bool {
+    if !parse_string(line, mut out) {
+        return false
+    }
+    if utf8 {
+        u8_u16(mut out16, out)
+        out16.sort_unstable()
+    }
+    true
+}

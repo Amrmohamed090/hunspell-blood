@@ -1,0 +1,26 @@
+// Port of Hunspell 1.7.6 src/tools/hunzip.cxx: unpacks an hzip file to standard output.
+namespace hunspell.tools.hunzip
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = hunspell.cli.argv()
+    if args.len() == 0 || hunspell.eq(args[0], b"-h") {
+        hunspell.cli.err(b"hunzip - decompress a hzip file to the standard output\nUsage: hunzip file.hz [password]\n")
+        return 1
+    }
+    let last: Vec<u8> = []
+    if args.len() > 1 {
+        last = args[1].clone()
+    }
+    let f = hunspell.FileMgr.open_hz(args[0], last)
+    // files of one block are already closed here, and upstream prints nothing for them
+    if !f.is_open() {
+        return 0
+    }
+    let out = hunspell.cli.Out {}
+    let line: Vec<u8> = []
+    while f.hz_getline(mut line) {
+        out.put(line)
+    }
+    out.flush()
+    0
+}
